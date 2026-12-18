@@ -11,7 +11,42 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestNetworkBackoff(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, map[string]string{"ifindex": "2", "statistics/rx_packets": "2", "statistics/tx_packets": "3", "statistics/rx_bytes": "250", "statistics/tx_bytes": "310"})
+
+	synctest.Test(t, func(t *testing.T) {
+		sequence := []error{unix.EAGAIN, unix.EINTR, nil, unix.ENOBUFS, unix.EAGAIN, unix.EAGAIN}
+		calls := 0
+		probe := activity{method: "test"}
+
+		probe.useNetwork(root, "eth0", 2, func(uint32, string) (counters, error) {
+			calls++
+
+			return counters{1}, sequence[calls-1]
+		})
+
+		delays := []int{1, 2, 1, 1, 2, 1}
+
+		for index, delay := range delays {
+			err := probe.observe(t.Context(), new(Result))
+			if !errors.Is(err, ErrInactive) || calls != index+1 || time.Until(probe.nextPoll()) != time.Duration(delay)*activityFloor {
+				t.Fatal(index, err, calls, probe.nextPoll())
+			}
+
+			probe.observe(t.Context(), new(Result))
+			time.Sleep(time.Until(probe.nextPoll()))
+		}
+
+		if probe.method != "test, sysfs" || probe.prior[0] != 2 {
+			t.Fatal("did not reset baseline after exhaustion")
+		}
+	})
+}
 
 func TestActivityDiscovery(t *testing.T) {
 	root := t.TempDir()

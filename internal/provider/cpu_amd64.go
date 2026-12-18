@@ -1,6 +1,10 @@
 package provider
 
-import "golang.org/x/sys/cpu"
+import (
+	"runtime"
+
+	"golang.org/x/sys/cpu"
+)
 
 func cpuid(leaf uint32) (eax, ebx, ecx, edx uint32)
 
@@ -11,30 +15,76 @@ func rdseed() (value uint64, valid bool)
 func rdrand() (value uint64, valid bool)
 
 func appendCPU(sources []Source) []Source {
-	_, vendorB, vendorC, vendorD := cpuid(0)
+	maximum, vendorB, vendorC, vendorD := cpuid(0)
 	signature, _, features, _ := cpuid(1)
 	intel := vendorB == 0x756e6547 && vendorD == 0x49656e69 && vendorC == 0x6c65746e
 	amd := vendorB == 0x68747541 && vendorD == 0x69746e65 && vendorC == 0x444d4163
 	virtual := features>>31 != 0
-	kind := Physical
-	group := "cpu-rng"
 
-	if virtual || (!intel && !amd) {
-		kind = Supplemental
+	var extended uint32
+
+	if maximum >= 7 {
+		_, extended, _, _ = cpuid(7)
 	}
 
+	host := nativeCPU()
+	group := "cpu-rng"
+
 	if virtual {
+		_, second, third, fourth := cpuid(0x40000000)
+		host = "hypervisor present; RDSEED provenance unverified"
+
+		if second == 0x7263694d && third == 0x666f736f && fourth == 0x76482074 {
+			host = "Hyper-V interface present; RDSEED provenance unverified"
+
+			if runtime.GOOS == "windows" {
+				host += " (VBS can enable Hyper-V)"
+			}
+		}
+	}
+
+	if host != "" {
 		group = "virtual-rng"
 	}
 
 	// Cyan Skillfish (family 17h, model 47h, stepping 0). Use only
 	// RDSEEDQ, never the affected 16/32-bit forms on Zen 5.
 	broken := amd && signature&0x0fff0fff == 0x00840f70
+	supported := extended&(1<<18) != 0 && cpu.X86.HasRDSEED
+	reason := seedExclusion(host, intel || amd, supported, broken)
+	kind := Physical
+
+	if reason != "" {
+		kind = Supplemental
+	}
+
+	random := features&(1<<30) != 0 && cpu.X86.HasRDRAND
 
 	return append(sources,
-		Source{Name: "rdseed", Group: group, Kind: kind, Read: instruction(cpu.X86.HasRDSEED && !broken, rdseed)},
-		Source{Name: "rdrand", Group: group, Kind: Generated, Read: instruction(cpu.X86.HasRDRAND, rdrand)},
+		Source{Name: "rdseed", Group: group, Kind: kind, Exclusion: reason, Read: instruction(supported && !broken, rdseed)},
+		Source{Name: "rdrand", Group: group, Kind: Generated, Exclusion: "DRBG output", Read: instruction(random, rdrand)},
 	)
+}
+
+func seedExclusion(host string, qualified, supported, broken bool) string {
+	if !supported {
+		if host != "" {
+			return host + "; RDSEED hidden or disabled"
+		}
+
+		return "RDSEED not advertised by CPUID or disabled"
+	}
+
+	switch {
+	case broken:
+		return "RDSEED disabled for affected AMD stepping"
+	case host != "":
+		return host
+	case !qualified:
+		return "unqualified CPU vendor"
+	default:
+		return ""
+	}
 }
 
 func counter() (string, func() uint64) {

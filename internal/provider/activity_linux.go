@@ -2,157 +2,20 @@ package provider
 
 import (
 	"bytes"
-	"context"
-	"math"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 const (
-	activityFloor      = 500 * time.Microsecond
-	activityCeiling    = 16 * time.Millisecond
 	maxActivityDevices = 4
 	networkRoot        = "/sys/class/net"
 )
-
-// First two lanes count completions or packets; the other two are
-// cumulative service milliseconds or bytes, respectively.
-type counters [4]uint64
-
-type activity struct {
-	mu       sync.Mutex
-	name     string
-	group    string
-	device   string
-	method   string
-	read     func() (counters, error)
-	prior    counters
-	last     time.Time
-	changed  time.Time
-	interval time.Duration
-	backoff  time.Duration
-}
-
-func (probe *activity) source() Source {
-	return Source{Name: probe.name, Group: probe.group, Kind: Observation, observe: probe.observe, nextPoll: probe.nextPoll, pollKey: probe.device, bursts: true}
-}
-
-func (probe *activity) nextPoll() time.Time {
-	probe.mu.Lock()
-	defer probe.mu.Unlock()
-
-	return probe.last.Add(probe.backoff)
-}
-
-func (probe *activity) observe(ctx context.Context, result *Result) error {
-	if !probe.mu.TryLock() {
-		return ErrUnavailable
-	}
-
-	defer probe.mu.Unlock()
-
-	result.Method = probe.method
-
-	err := ctx.Err()
-	if err != nil {
-		return err
-	}
-
-	if time.Since(probe.last) < probe.backoff {
-		return ErrInactive
-	}
-
-	current, err := probe.read()
-	result.Method = probe.method
-
-	if err != nil {
-		probe.last = time.Time{}
-
-		return err
-	}
-
-	err = ctx.Err()
-	if err != nil {
-		return err
-	}
-
-	return probe.update(result, current, time.Now())
-}
-
-func (probe *activity) update(result *Result, current counters, now time.Time) error {
-	previous := probe.last
-	prior := probe.prior
-
-	probe.last = now
-	probe.prior = current
-
-	reset := previous.IsZero() || !now.After(previous)
-
-	var delta counters
-
-	for index, value := range current {
-		delta[index] = value - prior[index]
-		if value < prior[index] || delta[index] > math.MaxInt64 {
-			reset = true
-		}
-	}
-
-	if reset || delta[0]+delta[1] > math.MaxInt64 {
-		probe.changed = now
-		probe.interval = 0
-		probe.backoff = activityFloor
-
-		return ErrInactive
-	}
-
-	// Trace the actual burst sizes including idle polls. A timer tick or
-	// byte update alone is not evidence of another completed operation.
-	if delta[0]|delta[1] == 0 {
-		if result.trace != nil {
-			result.trace(0, nil)
-		}
-
-		probe.backoff = min(probe.backoff*2, activityCeiling)
-
-		return ErrInactive
-	}
-
-	// These are intervals between *observed* changes. Poll spacing bounds
-	// the resolution; neither kernel batching nor caching is removed.
-	interval := now.Sub(probe.changed)
-
-	var fluctuation time.Duration
-
-	if probe.interval != 0 {
-		fluctuation = interval - probe.interval
-	}
-
-	if result.Samples >= maxPolls {
-		return ErrInactive
-	}
-
-	if result.Data == nil {
-		result.Data = make([]byte, 0, 7*8)
-	}
-
-	result.sample(int64(interval), int64(fluctuation), int64(now.Sub(previous)), int64(delta[0]), int64(delta[1]), int64(delta[2]), int64(delta[3]))
-
-	if result.trace != nil {
-		result.trace(int64(delta[0]+delta[1]), result.Data[len(result.Data)-7*8:])
-	}
-
-	probe.interval = interval
-	probe.changed = now
-	probe.backoff = max(activityFloor, probe.backoff/2)
-
-	return nil
-}
 
 func appendActivity(sources []Source) []Source {
 	for _, probe := range activityDevices() {
@@ -206,9 +69,13 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 		}
 
 		alias := ""
+
 		probe := &activity{name: group + ":" + name, group: group, method: method, device: group + ":" + key}
+		probe.labels = []string{"reads", "writes", "read-ms", "write-ms"}
 
 		if network {
+			probe.labels = []string{"rx-packets", "tx-packets", "rx-bytes", "tx-bytes"}
+
 			index, err := strconv.ParseUint(key, 10, 31)
 			if err != nil || index == 0 || !usableLink(path, name) {
 				continue
@@ -263,7 +130,7 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 		}
 
 		_, err := probe.read()
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrInactive) {
 			continue
 		}
 
@@ -320,11 +187,23 @@ func (probe *activity) useNetwork(path, name string, index uint32, request func(
 	method := probe.method
 	probe.method = method + ", rtnetlink stats64"
 
+	failures := 0
+
 	probe.read = func() (counters, error) {
 		if request != nil {
 			values, err := request(index, name)
 			if err == nil {
+				failures = 0
+
 				return values, nil
+			}
+
+			// Schedule retries like other polls, without sleeping in a worker.
+			failures++
+			if transientLink(err) && failures < linkAttempts {
+				probe.retry = time.Now().Add(activityFloor << (failures - 1))
+
+				return counters{}, ErrInactive
 			}
 		}
 

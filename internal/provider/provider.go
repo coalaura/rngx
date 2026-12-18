@@ -27,14 +27,16 @@ type Kind string
 // Name is a stable process-local identity. Group denotes possible sharing,
 // never a guarantee that different groups are independent.
 type Source struct {
-	Name     string
-	Group    string
-	Kind     Kind
-	Read     func(context.Context, *Batch) error
-	observe  func(context.Context, *Result) error
-	nextPoll func() time.Time
-	pollKey  string
-	bursts   bool
+	Name      string
+	Group     string
+	Kind      Kind
+	Exclusion string // Why this hardware path cannot supply direct physical output.
+	Read      func(context.Context, *Batch) error
+	observe   func(context.Context, *Result) error
+	nextPoll  func() time.Time
+	pollKey   string
+	burst     *activity
+	lanes     []string
 }
 
 // Batch is one hardware transaction unit. Observations use variable records.
@@ -53,7 +55,8 @@ type Result struct {
 	Data   []byte
 	timing *timingHistory
 	// Optional synchronous diagnostic tap. The record is borrowed.
-	trace func(int64, []byte)
+	trace   func(int64, []byte)
+	traceAt time.Time // Acquisition time for observations decoded in batches.
 }
 
 type response struct {
@@ -128,6 +131,7 @@ func discover() []Source {
 	sources := make([]Source, 0, maxWorkers+maxSensors)
 	sources = appendCPU(sources)
 	sources = appendTiming(sources)
+	sources = appendSystem(sources)
 
 	return appendDevices(sources)
 }
@@ -145,12 +149,16 @@ func Collect(ctx context.Context, sources []Source) []Result {
 
 // A syscall may ignore cancellation. Keep its slot and identity reserved until
 // it actually returns, and transfer ownership only to a live receiver.
-func (registry *Registry) Collect(ctx context.Context, sources []Source) []Result {
+func (registry *Registry) Collect(caller context.Context, sources []Source) []Result {
+	return registry.collect(caller, sources, collectionTimeout)
+}
+
+func (registry *Registry) collect(caller context.Context, sources []Source, timeout time.Duration) []Result {
 	if registry == nil {
 		registry = &processRegistry
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, collectionTimeout)
+	ctx, cancel := context.WithTimeout(caller, timeout)
 	defer cancel()
 
 	start := time.Now()
@@ -203,7 +211,7 @@ func (registry *Registry) Collect(ctx context.Context, sources []Source) []Resul
 		results[index].Err = nil
 		state := registry.acquire(sources[index].Name, device)
 
-		if sources[index].bursts {
+		if sources[index].burst != nil && state != nil {
 			queue[index].state = state
 		}
 
@@ -230,7 +238,7 @@ func (registry *Registry) Collect(ctx context.Context, sources []Source) []Resul
 			}
 
 			job := &queue[index]
-			if regular == 0 && sources[index].bursts && job.attempts > 0 {
+			if regular == 0 && sources[index].burst != nil && job.attempts > 0 {
 				job.next = time.Time{}
 
 				continue
@@ -286,7 +294,7 @@ func (registry *Registry) Collect(ctx context.Context, sources []Source) []Resul
 				queue[index].next = reply.next
 				reply.result.Duration += results[index].Duration
 
-				if sources[index].bursts {
+				if sources[index].burst != nil {
 					results[index].mergeBurst(&reply.result)
 
 					continue
@@ -305,8 +313,10 @@ func (registry *Registry) Collect(ctx context.Context, sources []Source) []Resul
 
 	for index := range results {
 		result := &results[index]
-		if result.Source.bursts && result.Data != nil {
-			result.Err = queue[index].state.finishSeries(ctx, result.Data)
+		if result.Source.burst != nil && result.Data != nil {
+			// The internal budget stops acquisition, not validation of the
+			// receiver-owned series. The caller can still veto acceptance.
+			result.Err = queue[index].state.finishSeries(caller, result.Data)
 			if result.Err != nil {
 				clear(result.Data)
 				result.Data = nil
@@ -398,13 +408,13 @@ func (registry *Registry) collectOne(ctx context.Context, state *history, index 
 	if state == nil {
 		result.Err = ErrUnavailable
 	} else {
-		if source.bursts {
+		if source.burst != nil {
 			result.Err = state.observe(ctx, result)
 		} else {
 			result.Err = state.collect(ctx, result)
 		}
 
-		if source.nextPoll != nil && (errors.Is(result.Err, ErrInactive) || source.bursts && result.Err == nil) {
+		if source.nextPoll != nil && (errors.Is(result.Err, ErrInactive) || source.burst != nil && result.Err == nil) {
 			reply.next = source.nextPoll()
 		}
 

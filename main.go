@@ -14,8 +14,8 @@ import (
 	"github.com/coalaura/plain/minimal"
 	"github.com/urfave/cli/v3"
 
-	"github.com/coalaura/rnginx/internal/generator"
-	"github.com/coalaura/rnginx/internal/provider"
+	"github.com/coalaura/rngx/internal/generator"
+	"github.com/coalaura/rngx/internal/provider"
 )
 
 type unbufferedWriter struct {
@@ -41,7 +41,7 @@ func main() {
 
 func command(output io.Writer) *cli.Command {
 	return &cli.Command{
-		Name:            "rnginx",
+		Name:            "rngx",
 		Usage:           "Write random bytes to stdout",
 		Description:     "Secure mode combines OS randomness and SHA3-256 conditioned local samples using HMAC_DRBG-SHA-256. Physical mode depends entirely on the hardware and its drivers. Health checks cannot establish unpredictability.",
 		Writer:          os.Stderr,
@@ -145,6 +145,10 @@ func outputEncoder(output io.Writer, encoding string) (io.WriteCloser, error) {
 func report(status provider.Status) {
 	source := status.Source
 	detail := fmt.Sprintf("%q [%s, group=%s, samples=%d, duration=%s] %s", source.Name, source.Kind, source.Group, status.Samples, status.Duration, status.Method)
+
+	if source.Exclusion != "" {
+		detail += " (excluded from physical: " + source.Exclusion + ")"
+	}
 
 	if status.Err != nil {
 		log.Warnf("%s: skipped: %v\n", detail, status.Err)

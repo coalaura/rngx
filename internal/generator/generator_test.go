@@ -9,10 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 
-	"github.com/coalaura/rnginx/internal/provider"
+	"github.com/coalaura/rngx/internal/provider"
 )
 
 type shortWriter struct{}
@@ -124,6 +125,26 @@ func TestReseedVector(t *testing.T) {
 		if hex.EncodeToString(output[:]) != want {
 			t.Fatalf("wrong request %d", index)
 		}
+	}
+}
+
+func TestPhysicalDiagnostics(t *testing.T) {
+	sources := []provider.Source{
+		{Name: "excluded", Kind: provider.Physical, Exclusion: "unverified hypervisor", Read: func(context.Context, *provider.Batch) error {
+			panic("excluded source read")
+		}},
+		{Name: "failed", Group: "hardware", Kind: provider.Physical, Read: func(context.Context, *provider.Batch) error {
+			return errors.New("device offline")
+		}},
+	}
+
+	generator := Generator{Sources: sources}
+
+	var output bytes.Buffer
+
+	err := generator.Physical(t.Context(), &output, 32)
+	if !errors.Is(err, ErrNoPhysical) || !strings.Contains(err.Error(), "unverified hypervisor") || !strings.Contains(err.Error(), "device offline") || output.Len() != 0 {
+		t.Fatalf("physical diagnostics: %v (%d bytes)", err, output.Len())
 	}
 }
 

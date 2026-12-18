@@ -18,6 +18,8 @@ import (
 // estimate of independent entropy.
 const assessmentFloor = 32
 
+const assessmentRounds = 6
+
 type rawSeries struct {
 	Name    string
 	Method  string
@@ -158,7 +160,7 @@ func TestRawCollectors(t *testing.T) {
 		t.Skip("cold starts allocate fresh working sets")
 	}
 
-	if os.Getenv("RNGINX_RAW_CHILD") == "1" {
+	if os.Getenv("rngx_RAW_CHILD") == "1" {
 		err := json.NewEncoder(os.Stdout).Encode(rawTrial(t.Context()))
 		if err != nil {
 			t.Fatal(err)
@@ -173,7 +175,7 @@ func TestRawCollectors(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 
 		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRawCollectors$")
-		child.Env = append(os.Environ(), "RNGINX_RAW_CHILD=1")
+		child.Env = append(os.Environ(), "rngx_RAW_CHILD=1")
 
 		output, err := child.Output()
 		cancel()
@@ -238,11 +240,15 @@ func TestRawCollectors(t *testing.T) {
 // A timed-out worker may outlive Collect: use bounded, private channels
 // and only consume the completed prefix, without waiting for a close.
 func rawTrial(ctx context.Context) []rawSeries {
-	sources := DiscoverContext(ctx)
+	return assess(ctx, DiscoverContext(ctx))
+}
+
+func assess(ctx context.Context, sources []Source) []rawSeries {
 	captures := make([]capture, len(sources))
 
 	start := time.Now()
 	sensors := false
+	repeat := make([]int, 0, len(sources))
 
 	for index, source := range sources {
 		limit := jitterSamples
@@ -252,11 +258,16 @@ func rawTrial(ctx context.Context) []rawSeries {
 			limit = maxPolls
 		}
 
+		if source.burst != nil {
+			repeat = append(repeat, index)
+			limit *= assessmentRounds
+		}
+
 		tap := &captures[index]
 		tap.stream = make(chan reading, limit)
 
-		if source.bursts {
-			tap.lanes = make([]capture, 7)
+		if len(source.lanes) > 0 {
+			tap.lanes = make([]capture, len(source.lanes))
 
 			for lane := range tap.lanes {
 				tap.lanes[lane].stream = make(chan reading, limit)
@@ -268,8 +279,22 @@ func rawTrial(ctx context.Context) []rawSeries {
 				result.trace = func(first int64, rest []byte) {
 					elapsed := time.Since(start)
 
-					if source.bursts {
+					if !result.traceAt.IsZero() {
+						elapsed = result.traceAt.Sub(start)
+					}
+
+					if source.burst != nil {
 						tap.offerBurst(elapsed, first, rest)
+
+						return
+					}
+
+					if len(tap.lanes) > 0 {
+						tap.lanes[0].offer(elapsed, first)
+
+						for lane := range tap.lanes[1:] {
+							tap.lanes[lane+1].offer(elapsed, int64(binary.LittleEndian.Uint64(rest[lane*8:])))
+						}
 
 						return
 					}
@@ -312,7 +337,32 @@ func rawTrial(ctx context.Context) []rawSeries {
 	var registry Registry
 
 	results := registry.Collect(ctx, sources)
-	defer Clear(results)
+	Clear(results)
+
+	// Repeat only short polled series. Keep one monotonic origin, one
+	// health registry and the same baselines across all rounds.
+	if len(repeat) != 0 {
+		polls := make([]Source, 0, len(repeat)+1)
+
+		for _, index := range repeat {
+			polls = append(polls, sources[index])
+		}
+
+		polls = append(polls, sources[len(sources)-1])
+
+		for range assessmentRounds - 1 {
+			if ctx.Err() != nil {
+				break
+			}
+
+			round := registry.Collect(ctx, polls)
+			Clear(round)
+
+			for position, index := range repeat {
+				results[index] = round[position]
+			}
+		}
+	}
 
 	series := make([]rawSeries, 0, len(captures))
 
@@ -327,14 +377,11 @@ func rawTrial(ctx context.Context) []rawSeries {
 			continue
 		}
 
-		series = append(series, tap.series(name+"/poll-total", result))
-		labels := []string{"interval-ns", "fluctuation-ns", "poll-ns", "reads", "writes", "read-ms", "write-ms"}
-
-		if result.Source.Group == "network" {
-			labels = []string{"interval-ns", "fluctuation-ns", "poll-ns", "rx-packets", "tx-packets", "rx-bytes", "tx-bytes"}
+		if result.Source.burst != nil {
+			series = append(series, tap.series(name+"/poll-total", result))
 		}
 
-		for lane, label := range labels {
+		for lane, label := range result.Source.lanes {
 			series = append(series, tap.lanes[lane].series(name+"/"+label, result))
 		}
 	}
@@ -345,7 +392,7 @@ func rawTrial(ctx context.Context) []rawSeries {
 func (tap *capture) offerBurst(elapsed time.Duration, total int64, record []byte) {
 	tap.offer(elapsed, total)
 
-	for lane := range len(record) / 8 {
+	for lane := range min(len(tap.lanes), len(record)/8) {
 		tap.lanes[lane].offer(elapsed, int64(binary.LittleEndian.Uint64(record[lane*8:])))
 	}
 }

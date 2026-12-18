@@ -28,7 +28,7 @@ func appendDevices(sources []Source) []Source {
 		}
 
 		if err == nil {
-			sources = append(sources, Source{Name: path, Group: "tpm", Kind: Generated, Read: tpmRandom(path)})
+			sources = append(sources, Source{Name: path, Group: "tpm", Kind: Generated, Exclusion: "TPM GetRandom is generated output", Read: tpmRandom(path)})
 		}
 
 		path = "/dev/ptp" + suffix
@@ -105,6 +105,13 @@ func hardwareSource(driver string) Source {
 	}
 
 	physical := source.Kind == Physical
+	if !physical {
+		source.Exclusion = "unqualified hardware RNG driver or binding"
+
+		if driver == "" || driver == "none" {
+			source.Exclusion = "no active hardware RNG driver visible"
+		}
+	}
 
 	valid := func() bool {
 		return currentDriver() == driver && (!physical || exclusiveDriver(driver))

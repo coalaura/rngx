@@ -49,7 +49,6 @@ func appendTiming(sources []Source) []Source {
 		Source{Name: "l2-target", Group: "cpu-timing", Kind: Observation, observe: memoryTiming(second, sizes.line)},
 		Source{Name: "llc-target", Group: "cpu-timing", Kind: Observation, observe: memoryTiming(last, sizes.line)},
 		Source{Name: "large-working-set", Group: "cpu-timing", Kind: Observation, observe: memoryTiming(large, sizes.line)},
-		Source{Name: "clock-comparison", Group: "clock", Kind: Observation, observe: clockComparison},
 	)
 
 	return appendScheduler(sources)
@@ -197,6 +196,24 @@ func measure(ctx context.Context, result *Result, read func() uint64, count int,
 }
 
 func measureChecked(ctx context.Context, result *Result, read func() uint64, count int, work func() bool) error {
+	return measureDeltas(ctx, result, count, func() (int64, error) {
+		start := read()
+		valid := work()
+		end := read()
+
+		if !valid {
+			return 0, ErrUnavailable
+		}
+
+		if end < start {
+			return 0, errTimer
+		}
+
+		return int64(end - start), nil
+	})
+}
+
+func measureDeltas(ctx context.Context, result *Result, count int, sample func() (int64, error)) error {
 	result.Data = make([]byte, 0, count*8)
 
 	history := result.timing
@@ -225,19 +242,11 @@ func measureChecked(ctx context.Context, result *Result, read func() uint64, cou
 			return err
 		}
 
-		start := read()
-		valid := work()
-		end := read()
-
-		if !valid {
-			return ErrUnavailable
+		delta, err := sample()
+		if err != nil {
+			return err
 		}
 
-		if end < start {
-			return errTimer
-		}
-
-		delta := int64(end - start)
 		result.sample(delta)
 
 		if delta < 0 || !history.tests.accept(uint64(delta), timerRun, timerMatches) {
@@ -356,50 +365,4 @@ func periodic(data []byte) bool {
 	}
 
 	return false
-}
-
-// Measure changes in relative phase, bracketing each reference read to
-// separate read latency from time spent yielding to the scheduler.
-func clockComparison(ctx context.Context, result *Result) error {
-	result.Method = "relative phase, read and yield ns"
-	result.Data = make([]byte, 0, 128*32)
-
-	origin := time.Now()
-
-	var baseline int64
-
-	for index := range 128 {
-		err := ctx.Err()
-		if err != nil {
-			return err
-		}
-
-		before := time.Since(origin).Nanoseconds()
-
-		runtime.Gosched()
-
-		start := time.Since(origin).Nanoseconds()
-		stamp, err := referenceClock()
-		end := time.Since(origin).Nanoseconds()
-
-		if err != nil {
-			return err
-		}
-
-		midpoint := start + (end-start)/2
-		phase := stamp - midpoint
-
-		if index == 0 {
-			baseline = phase
-		}
-
-		result.sample(midpoint, phase-baseline, end-start, start-before)
-	}
-
-	_, modeLimit := timingLimits(result.Samples)
-	if dominantDuration(result.Data[8:], 32, modeLimit) {
-		return ErrInactive
-	}
-
-	return nil
 }

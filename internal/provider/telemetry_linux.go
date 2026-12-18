@@ -217,6 +217,17 @@ func discoverSensors(sources []Source, root string) []Source {
 		for _, family := range sensorFamilies {
 			if index < len(families[family]) && len(sources) < limit {
 				item := &families[family][index]
+
+				if family == "energy" || family == "power" {
+					probe := powerProbe(item.path, family, family == "power", item.path)
+					probe.minimum = item.interval
+					probe.group = item.group
+
+					sources = append(sources, probe.source())
+
+					continue
+				}
+
 				probe := &sensor{path: item.path, group: item.group, interval: item.interval}
 				sources = append(sources, Source{Name: probe.path, Group: probe.group, Kind: Observation, observe: probe.observe, nextPoll: probe.nextPoll})
 			}

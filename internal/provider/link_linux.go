@@ -2,6 +2,7 @@ package provider
 
 import (
 	"encoding/binary"
+	"errors"
 
 	"golang.org/x/sys/unix"
 )
@@ -9,7 +10,12 @@ import (
 const (
 	linkHeader   = unix.SizeofNlMsghdr + unix.SizeofIfInfomsg
 	linkSequence = 1
+	linkAttempts = 3
 )
+
+func transientLink(err error) bool {
+	return errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) || errors.Is(err, unix.ENOBUFS) || errors.Is(err, unix.EBUSY) || errors.Is(err, unix.ETIMEDOUT)
+}
 
 // Request one interface, without dumping the namespace or subscribing to
 // events. A fresh nonblocking socket isolates each sequence and needs no
@@ -39,9 +45,13 @@ func linkStats(index uint32, name string) (counters, error) {
 	var reply [16384]byte
 
 	size, from, err := unix.Recvfrom(file, reply[:], unix.MSG_TRUNC)
+	if err != nil {
+		return counters{}, err
+	}
+
 	kernel, ok := from.(*unix.SockaddrNetlink)
 
-	if err != nil || !ok || kernel.Pid != 0 || kernel.Groups != 0 || size <= 0 || size > len(reply) {
+	if !ok || kernel.Pid != 0 || kernel.Groups != 0 || size <= 0 || size > len(reply) {
 		return counters{}, ErrUnavailable
 	}
 
@@ -50,11 +60,20 @@ func linkStats(index uint32, name string) (counters, error) {
 
 func parseLink(reply []byte, index uint32, name string) (counters, error) {
 	order := binary.NativeEndian
-	if len(reply) < linkHeader || order.Uint32(reply) != uint32(len(reply)) || order.Uint16(reply[4:]) != unix.RTM_NEWLINK {
+	if len(reply) < unix.SizeofNlMsghdr+4 || order.Uint32(reply) != uint32(len(reply)) || order.Uint32(reply[8:]) != linkSequence || order.Uint16(reply[6:])&unix.NLM_F_MULTI != 0 {
 		return counters{}, ErrUnavailable
 	}
 
-	if order.Uint16(reply[6:])&unix.NLM_F_MULTI != 0 || order.Uint32(reply[8:]) != linkSequence || order.Uint32(reply[unix.SizeofNlMsghdr+4:]) != index {
+	if order.Uint16(reply[4:]) == unix.NLMSG_ERROR {
+		code := int32(order.Uint32(reply[unix.SizeofNlMsghdr:]))
+		if code < 0 && code >= -4095 {
+			return counters{}, unix.Errno(-code)
+		}
+
+		return counters{}, ErrUnavailable
+	}
+
+	if len(reply) < linkHeader || order.Uint16(reply[4:]) != unix.RTM_NEWLINK || order.Uint32(reply[unix.SizeofNlMsghdr+4:]) != index {
 		return counters{}, ErrUnavailable
 	}
 

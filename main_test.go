@@ -11,13 +11,13 @@ import (
 )
 
 func TestColdStart(t *testing.T) {
-	if os.Getenv("RNGINX_COLD_CHILD") != "1" {
+	if os.Getenv("rngx_COLD_CHILD") != "1" {
 		return
 	}
 
 	var output bytes.Buffer
 
-	err := command(&output).Run(t.Context(), []string{"rnginx"})
+	err := command(&output).Run(t.Context(), []string{"rngx"})
 	if err != nil || output.Len() != 32 {
 		t.Fatalf("default request: %d bytes, %v", output.Len(), err)
 	}
@@ -28,7 +28,7 @@ func TestColdStart(t *testing.T) {
 func BenchmarkColdStart(b *testing.B) {
 	b.ReportAllocs()
 
-	environment := append(os.Environ(), "RNGINX_COLD_CHILD=1")
+	environment := append(os.Environ(), "rngx_COLD_CHILD=1")
 
 	for b.Loop() {
 		ctx, cancel := context.WithTimeout(b.Context(), 5*time.Second)
@@ -48,12 +48,12 @@ func BenchmarkColdStart(b *testing.B) {
 func TestByteCount(t *testing.T) {
 	var output bytes.Buffer
 
-	err := command(&output).Run(t.Context(), []string{"rnginx", "--bytes", "-1"})
+	err := command(&output).Run(t.Context(), []string{"rngx", "--bytes", "-1"})
 	if err == nil || output.Len() != 0 {
 		t.Fatalf("negative count: %d bytes, %v", output.Len(), err)
 	}
 
-	err = command(&output).Run(t.Context(), []string{"rnginx", "-n", "065537", "-v"})
+	err = command(&output).Run(t.Context(), []string{"rngx", "-n", "065537", "-v"})
 	if err != nil || output.Len() != 65537 {
 		t.Fatalf("verbose, multi-request output: %d bytes, %v", output.Len(), err)
 	}
@@ -62,7 +62,7 @@ func TestByteCount(t *testing.T) {
 func TestBase64AcrossRequests(t *testing.T) {
 	var output bytes.Buffer
 
-	err := command(&output).Run(t.Context(), []string{"rnginx", "-n", "65537", "-e", "base64"})
+	err := command(&output).Run(t.Context(), []string{"rngx", "-n", "65537", "-e", "base64"})
 	if err != nil {
 		t.Fatal(err)
 	}

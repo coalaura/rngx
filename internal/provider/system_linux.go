@@ -1,0 +1,172 @@
+package provider
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+)
+
+func appendNative(sources []Source) []Source {
+	sources = appendUsage(sources)
+	sources = appendProbe(sources, &activity{
+		name:   "interrupts",
+		group:  "cpu-timing",
+		method: "/proc/stat, interrupt and scheduler deltas",
+		labels: []string{"irq", "softirq", "switches", "forks"},
+		read:   procReader(),
+	})
+
+	sources = appendPower(sources, "/sys/devices/system/cpu")
+
+	return appendPerformance(sources)
+}
+
+func procReader() func() (counters, error) {
+	// procfs can split an otherwise complete stat file across reads.
+	buffer := make([]byte, 128<<10)
+
+	return func() (counters, error) {
+		return parseSystem(readSystemStat(buffer))
+	}
+}
+
+func readSystemStat(buffer []byte) []byte {
+	file, err := os.Open("/proc/stat")
+	if err != nil {
+		return nil
+	}
+
+	defer file.Close()
+
+	count, err := io.ReadFull(file, buffer)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil
+	}
+
+	return buffer[:count]
+}
+
+func parseSystem(text []byte) (counters, error) {
+	var values counters
+
+	keys := [...]string{"intr ", "softirq ", "ctxt ", "processes "}
+	found := 0
+
+	for line := range bytes.Lines(text) {
+		for index, key := range keys {
+			if !bytes.HasPrefix(line, []byte(key)) {
+				continue
+			}
+
+			field, _, _ := bytes.Cut(bytes.TrimSpace(line[len(key):]), []byte(" "))
+
+			value, err := strconv.ParseUint(string(field), 10, 64)
+			if err != nil || found&(1<<index) != 0 {
+				return counters{}, ErrUnavailable
+			}
+
+			values[index] = value
+			found |= 1 << index
+		}
+	}
+
+	if found != 15 {
+		return counters{}, ErrUnavailable
+	}
+
+	return values, nil
+}
+
+func powerProbe(name, label string, gauge bool, paths ...string) *activity {
+	labels := []string{label}
+
+	if len(paths) == 2 {
+		labels = append(labels, "entries")
+	}
+
+	return &activity{
+		name:   name,
+		group:  "cpu-timing",
+		method: strings.Join(paths, ", ") + " deltas",
+		labels: labels,
+		gauge:  gauge,
+		read: func() (counters, error) {
+			var (
+				values counters
+				buffer [32]byte
+			)
+
+			for index, path := range paths {
+				text := readStat(path, buffer[:])
+
+				if label == "power" {
+					// Battery current direction can make power_now negative.
+					value, err := strconv.ParseInt(string(text), 10, 63)
+					if err != nil {
+						return counters{}, ErrUnavailable
+					}
+
+					values[index] = uint64(value + 1<<62)
+
+					continue
+				}
+
+				value, err := strconv.ParseUint(string(text), 10, 63)
+				if err != nil {
+					return counters{}, ErrUnavailable
+				}
+
+				values[index] = value
+			}
+
+			return values, nil
+		},
+	}
+}
+
+func appendPower(sources []Source, root string) []Source {
+	// Sample representative policies rather than every logical CPU.
+	policies := directory(root + "/cpufreq")
+	if len(policies) == 0 {
+		policies = []string{"cpu0"}
+	}
+
+	selected := 0
+
+	for _, policy := range policies[:min(len(policies), 8)] {
+		path := root + "/cpufreq/" + policy
+
+		if policy == "cpu0" {
+			path = root + "/cpu0/cpufreq"
+		}
+
+		before := len(sources)
+
+		frequency := path + "/cpuinfo_cur_freq"
+		if attribute(frequency) == "" {
+			frequency = path + "/scaling_cur_freq"
+		}
+
+		sources = appendProbe(sources, powerProbe("frequency:"+policy, "kHz", true, frequency))
+		sources = appendProbe(sources, powerProbe("transitions:"+policy, "transitions", false, path+"/stats/total_trans"))
+
+		if len(sources) > before {
+			selected++
+		}
+
+		if selected == 2 {
+			break
+		}
+	}
+
+	for index := range 4 {
+		state := "state" + strconv.Itoa(index)
+		path := root + "/cpu0/cpuidle/" + state
+		sources = appendProbe(sources, powerProbe("idle:"+state, "residency-us", false, path+"/time", path+"/usage"))
+	}
+
+	return sources
+}

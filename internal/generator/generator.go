@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"strings"
 	"time"
 
-	"github.com/coalaura/rnginx/internal/provider"
+	"github.com/coalaura/rngx/internal/provider"
 )
 
 const (
@@ -44,10 +46,18 @@ func (generator Generator) Secure(ctx context.Context, output io.Writer, count i
 func (generator Generator) Physical(ctx context.Context, output io.Writer, count int64) error {
 	sources := make([]provider.Source, 0, len(generator.Sources))
 
+	var reasons []string
+
 	for _, source := range generator.Sources {
-		if source.Kind == provider.Physical {
+		if source.Exclusion != "" {
+			reasons = append(reasons, source.Name+": "+source.Exclusion)
+		} else if source.Kind == provider.Physical {
 			sources = append(sources, source)
 		}
+	}
+
+	if runtime.GOARCH == "arm64" && runtime.GOOS != "linux" {
+		reasons = append(reasons, "no verified direct ARM64 hardware seed interface on "+runtime.GOOS)
 	}
 
 	groups := make(map[string]bool, len(sources))
@@ -66,7 +76,9 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 				generator.Report(result.Status)
 			}
 
-			if result.Err == nil {
+			if result.Err != nil {
+				reasons = append(reasons, result.Source.Name+": "+result.Err.Error())
+			} else {
 				if groups[result.Source.Group] {
 					clear(result.Data)
 					result.Data = nil
@@ -91,6 +103,12 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 		}
 
 		if len(sources) == 0 {
+			clear(block[:])
+
+			if len(reasons) > 0 {
+				return fmt.Errorf("%w: %s", ErrNoPhysical, strings.Join(reasons, "; "))
+			}
+
 			return ErrNoPhysical
 		}
 
