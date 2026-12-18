@@ -3,7 +3,10 @@ package provider
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"os"
 	"testing"
+	"time"
 )
 
 type testTPM struct {
@@ -56,12 +59,53 @@ func TestTPMShortReplies(t *testing.T) {
 }
 
 func TestProxyDrivers(t *testing.T) {
-	drivers := []string{"", "none", "tpm-rng-0", "virtio_rng.0"}
+	drivers := []string{"", "none", "tpm-rng-0", "virtio_rng.0", "hw_random", "unknown", "stm32-rng-proxy", "rdseed"}
 
 	for _, driver := range drivers {
 		source := hardwareSource(driver)
 		if source.Kind == Physical {
 			t.Errorf("driver %q qualified for physical output", driver)
 		}
+	}
+}
+
+func TestSensorUpdates(t *testing.T) {
+	probe := sensor{path: t.TempDir() + "/fan1_input", interval: time.Second}
+
+	var result Result
+
+	write := func(value string) {
+		err := os.WriteFile(probe.path, []byte(value), 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("1000\n")
+
+	err := probe.observe(t.Context(), &result)
+	if !errors.Is(err, ErrInactive) {
+		t.Fatal(err)
+	}
+
+	write("1020")
+
+	err = probe.observe(t.Context(), &result)
+	if !errors.Is(err, ErrInactive) || result.Samples != 0 {
+		t.Fatal("polled before sensor update interval")
+	}
+
+	probe.last = probe.last.Add(-probe.interval)
+
+	err = probe.observe(t.Context(), &result)
+	if err != nil || result.Samples != 1 || binary.LittleEndian.Uint64(result.Data[8:]) != 1020 {
+		t.Fatal("missing update")
+	}
+
+	write("oops")
+
+	err = probe.read(&result)
+	if err == nil || result.Samples != 1 {
+		t.Fatal("malformed sensor data accepted")
 	}
 }

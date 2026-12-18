@@ -5,95 +5,177 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"slices"
+	"sync"
 	"time"
 )
 
 const (
-	Physical    Kind = "physical"
-	Generated   Kind = "generated"
-	Observation Kind = "observation"
+	Physical     Kind = "physical"
+	Generated    Kind = "generated"
+	Supplemental Kind = "supplemental"
+	Observation  Kind = "observation"
 
 	collectionTimeout = time.Second
+	maxSources        = 32
 )
 
 type Kind string
 
-// Group identifies a shared dependency, not a claim of independence.
+// Name is a stable process-local identity. Group denotes possible sharing,
+// never a guarantee that different groups are independent.
 type Source struct {
-	Name  string
-	Group string
-	Kind  Kind
-	Read  func(context.Context, *Batch) error
+	Name    string
+	Group   string
+	Kind    Kind
+	Read    func(context.Context, *Batch) error
+	observe func(context.Context, *Result) error
 }
 
+// Batch is one hardware transaction unit. Observations use variable records.
 type Batch [64]byte
 
+type Status struct {
+	Source   Source
+	Method   string
+	Samples  int
+	Duration time.Duration
+	Err      error
+}
+
 type Result struct {
-	Source Source
-	Data   Batch
-	Err    error
+	Status
+	Data []byte
 }
 
 type response struct {
-	index int
-	data  Batch
-	err   error
+	index  int
+	result Result
 }
 
-var ErrUnavailable = errors.New("unavailable")
+var (
+	ErrUnavailable = errors.New("unavailable")
+	ErrInactive    = errors.New("insufficient activity")
+	ErrQuarantined = errors.New("quarantined")
+	registryMu     sync.Mutex
+	registry       = make(map[string]*history)
+	workers        = make(chan struct{}, maxSources)
+	discoverOnce   sync.Once
+	discovered     []Source
+	discoveryDone  = make(chan struct{})
+)
 
-func (batch *Batch) put(index int, value int64) {
-	binary.LittleEndian.PutUint64(batch[index*8:], uint64(value))
+func (result *Result) sample(values ...int64) {
+	for _, value := range values {
+		result.Data = binary.LittleEndian.AppendUint64(result.Data, uint64(value))
+	}
+
+	result.Samples++
 }
 
 func Discover() []Source {
-	sources := []Source{
-		{Name: "execution-jitter", Group: "cpu-timing", Kind: Observation, Read: jitter},
-		{Name: "cache-timing", Group: "cpu-timing", Kind: Observation, Read: memoryTiming(8 << 10)},
-		{Name: "dram-timing", Group: "cpu-timing", Kind: Observation, Read: memoryTiming(32 << 20)},
-		{Name: "clock-drift", Group: "clock", Kind: Observation, Read: clockDrift},
+	return DiscoverContext(context.Background())
+}
+
+func DiscoverContext(ctx context.Context) []Source {
+	discoverOnce.Do(func() {
+		go func() {
+			discovered = discover()
+			close(discoveryDone)
+		}()
+	})
+
+	select {
+	case <-discoveryDone:
+		return append([]Source(nil), discovered...)
+	case <-ctx.Done():
+	case <-time.After(collectionTimeout):
 	}
 
+	return appendCPU(nil)
+}
+
+func discover() []Source {
+	sources := make([]Source, 0, maxSources)
 	sources = appendCPU(sources)
+	sources = appendTiming(sources)
 
 	return appendDevices(sources)
 }
 
-// Collect keeps registry order regardless of scheduling. A stalled driver must
-// neither block the other collectors nor write into a returned result.
+func Clear(results []Result) {
+	for index := range results {
+		clear(results[index].Data)
+		results[index].Data = nil
+	}
+}
+
+// A syscall may ignore cancellation. Keep its slot and identity reserved until
+// it actually returns, and transfer ownership only to a live receiver.
 func Collect(ctx context.Context, sources []Source) []Result {
 	ctx, cancel := context.WithTimeout(ctx, collectionTimeout)
 	defer cancel()
 
+	start := time.Now()
 	results := make([]Result, len(sources))
-	replies := make(chan response, len(sources))
+	replies := make(chan response)
+	pending := 0
 
 	for index, source := range sources {
 		results[index].Source = source
-		results[index].Err = context.DeadlineExceeded
+
+		err := ctx.Err()
+		if err != nil {
+			results[index].Err = err
+
+			continue
+		}
+
+		state := acquire(source.Name)
+		if state == nil {
+			results[index].Err = ErrUnavailable
+
+			continue
+		}
+
+		pending++
 
 		go func() {
-			reply := response{index: index}
-			reply.err = source.Read(ctx, &reply.data)
+			result := Result{Source: source}
+			started := time.Now()
 
-			if reply.err == nil {
-				reply.err = check(source.Kind, &reply.data)
+			result.Err = state.collect(ctx, &result)
+			result.Duration = time.Since(started)
+
+			state.mu.Unlock()
+
+			<-workers
+
+			if result.Err != nil {
+				clear(result.Data)
+				result.Data = nil
 			}
 
-			replies <- reply
+			select {
+			case replies <- response{index: index, result: result}:
+			case <-ctx.Done():
+				clear(result.Data)
+			}
 		}()
 	}
 
-	for range sources {
+	for range pending {
 		select {
 		case reply := <-replies:
-			results[reply.index].Err = reply.err
-
-			if reply.err == nil {
-				results[reply.index].Data = reply.data
-			}
+			results[reply.index] = reply.result
 		case <-ctx.Done():
+			for index := range results {
+				result := &results[index]
+				if result.Err == nil && result.Data == nil {
+					result.Err = ctx.Err()
+					result.Duration = time.Since(start)
+				}
+			}
+
 			return results
 		}
 	}
@@ -101,42 +183,31 @@ func Collect(ctx context.Context, sources []Source) []Result {
 	return results
 }
 
-// These are gross failure checks, not estimates of min-entropy. Hardware
-// random bytes should be diffuse; sensor and timing words are often biased.
-func check(kind Kind, batch *Batch) error {
-	var counts [256]byte
+func acquire(name string) *history {
+	registryMu.Lock()
+	defer registryMu.Unlock()
 
-	if kind != Observation {
-		for _, value := range batch {
-			counts[value]++
-			if counts[value] >= 12 {
-				return errors.New("excessive byte repetition")
-			}
-		}
-	}
-
-	var (
-		words   [8]uint64
-		changes int
-	)
-
-	for index := range words {
-		word := binary.LittleEndian.Uint64(batch[index*8:])
-
-		if kind != Observation && slices.Contains(words[:index], word) {
-			return errors.New("repeated random word")
+	state := registry[name]
+	if state == nil {
+		// Never evict a quarantine to make room for a new identity.
+		if len(registry) >= 256 {
+			return nil
 		}
 
-		if index > 0 && word != words[index-1] {
-			changes++
-		}
-
-		words[index] = word
+		state = new(history)
+		registry[name] = state
 	}
 
-	if changes < 2 {
-		return errors.New("insufficient variation")
+	if !state.mu.TryLock() {
+		return nil
 	}
 
-	return nil
+	select {
+	case workers <- struct{}{}:
+		return state
+	default:
+		state.mu.Unlock()
+
+		return nil
+	}
 }

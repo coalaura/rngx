@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -14,211 +14,213 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var sensorPatterns = []string{
-	"/sys/class/hwmon/hwmon*/temp*_input",
-	"/sys/class/hwmon/hwmon*/power*_input",
-	"/sys/class/hwmon/hwmon*/power*_average",
-	"/sys/class/hwmon/hwmon*/energy*_input",
-	"/sys/class/thermal/thermal_zone*/temp",
-	"/sys/class/power_supply/*/power_now",
-	"/sys/class/power_supply/*/current_now",
-	"/sys/class/powercap/*/energy_uj",
-}
-
 func appendDevices(sources []Source) []Source {
 	sources = append(sources, hardwareSource(currentDriver()))
 
-	managed, _ := filepath.Glob("/dev/tpmrm[0-9]*")
-	devices, _ := filepath.Glob("/dev/tpm[0-9]*")
+	for index := range 4 {
+		suffix := strconv.Itoa(index)
+		path := "/dev/tpmrm" + suffix
 
-	for _, device := range devices {
-		index := strings.TrimPrefix(device, "/dev/tpm")
-
-		_, err := os.Stat("/dev/tpmrm" + index)
+		_, err := os.Stat(path)
 		if os.IsNotExist(err) {
-			managed = append(managed, device)
+			path = "/dev/tpm" + suffix
+			_, err = os.Stat(path)
+		}
+
+		if err == nil {
+			sources = append(sources, Source{Name: path, Group: "tpm", Kind: Generated, Read: tpmRandom(path)})
+		}
+
+		path = "/dev/ptp" + suffix
+
+		_, err = os.Stat(path)
+		if err == nil {
+			sources = append(sources, Source{Name: path, Group: "clock", Kind: Observation, observe: hardwareClock(path)})
 		}
 	}
 
-	for _, device := range managed {
-		sources = append(sources, Source{Name: device, Group: "tpm", Kind: Generated, Read: tpmRandom(device)})
-	}
-
-	clocks, _ := filepath.Glob("/dev/ptp[0-9]*")
-
-	for _, path := range clocks {
-		sources = append(sources, Source{Name: path, Group: "clock", Kind: Observation, Read: hardwareClock(path)})
-	}
-
-	for _, pattern := range sensorPatterns {
-		paths, _ := filepath.Glob(pattern)
-
-		for _, path := range paths {
-			sources = append(sources, Source{Name: path, Group: "telemetry", Kind: Observation, Read: telemetry(path)})
-		}
-	}
-
-	return sources
+	return appendSensors(sources)
 }
 
-func currentDriver() string {
-	data, err := os.ReadFile("/sys/class/misc/hw_random/rng_current")
+func attribute(path string) string {
+	file, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
 
-	return strings.TrimSpace(string(data))
-}
+	defer file.Close()
 
-// The kernel can expose another generator through /dev/hwrng. Treat missing
-// driver information and known proxies conservatively. A driver name alone
-// cannot attest the physical origin of its output.
-func hardwareSource(driver string) Source {
-	source := Source{Name: "hwrng", Group: "kernel-hwrng", Kind: Generated, Read: hardwareRandom}
+	var buffer [128]byte
 
-	if driver == "" || driver == "none" {
-		return source
+	count, err := file.Read(buffer[:])
+	if err != nil || count == len(buffer) {
+		return ""
 	}
 
-	source.Name += ":" + driver
+	return strings.TrimSpace(string(buffer[:count]))
+}
+
+func currentDriver() string {
+	return attribute("/sys/class/misc/hw_random/rng_current")
+}
+
+func exclusiveDriver(driver string) bool {
+	// The kernel's hwrng read buffer can be shared across driver switches.
+	return attribute("/sys/class/misc/hw_random/rng_available") == driver
+}
+
+func hardwareSource(driver string) Source {
+	source := Source{Name: "hwrng", Group: "kernel-hwrng", Kind: Supplemental}
+
+	if driver != "" && driver != "none" {
+		source.Name += ":" + driver
+	}
+
 	name := strings.ToLower(driver)
 
 	switch {
 	case strings.Contains(name, "tpm"):
 		source.Group = "tpm"
-	case strings.Contains(name, "virtio"), strings.Contains(name, "hyperv"), strings.Contains(name, "vmware"):
+	case name == "hw_random", strings.Contains(name, "virtio"), strings.Contains(name, "hyperv"), strings.Contains(name, "vmware"):
 		source.Group = "virtual-rng"
-	case strings.Contains(name, "rdrand"), strings.Contains(name, "cpu-rng"):
+	case strings.Contains(name, "rdrand"), strings.Contains(name, "cpu-rng"), strings.Contains(name, "rdseed"):
 		source.Group = "cpu-rng"
-	default:
-		source.Kind = Physical
+	case driver == "stm32-rng" && (runtime.GOARCH == "arm" || runtime.GOARCH == "arm64") && exclusiveDriver(driver):
+		// Linux stm32-rng returns the SoC RNG data register. Require a
+		// platform binding as well as an exact name, never a substring.
+		binding := "/sys/bus/platform/drivers/stm32-rng"
 
-		source.Read = func(ctx context.Context, batch *Batch) error {
-			err := hardwareRandom(ctx, batch)
-			if err != nil {
-				return err
+		entries := directory(binding)
+		_, hypervisor := os.Stat("/sys/firmware/devicetree/base/hypervisor")
+
+		if os.IsNotExist(hypervisor) {
+			for _, entry := range entries {
+				_, err := os.Readlink(binding + "/" + entry)
+				if strings.HasSuffix(entry, ".rng") && err == nil {
+					source.Kind = Physical
+					source.Group = "soc-rng"
+				}
 			}
-
-			if currentDriver() != driver {
-				return errors.New("hwrng driver changed")
-			}
-
-			return nil
 		}
+	}
+
+	physical := source.Kind == Physical
+
+	valid := func() bool {
+		return currentDriver() == driver && (!physical || exclusiveDriver(driver))
+	}
+
+	source.Read = func(ctx context.Context, batch *Batch) error {
+		if !valid() {
+			return ErrUnavailable
+		}
+
+		err := hardwareRandom(ctx, batch)
+		if err != nil {
+			return err
+		}
+
+		if !valid() {
+			return ErrUnavailable
+		}
+
+		return nil
 	}
 
 	return source
 }
 
+func openDevice(path, identity string, flags int) (*os.File, error) {
+	device, err := os.OpenFile(path, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	var stat unix.Stat_t
+
+	err = unix.Fstat(int(device.Fd()), &stat)
+	if err != nil || stat.Mode&unix.S_IFMT != unix.S_IFCHR {
+		device.Close()
+
+		return nil, errors.New("invalid character device")
+	}
+
+	number := uint64(stat.Rdev)
+
+	actual := fmt.Sprintf("%d:%d", unix.Major(number), unix.Minor(number))
+	if actual != attribute(identity+"/dev") {
+		device.Close()
+
+		return nil, errors.New("unverified device identity")
+	}
+
+	return device, nil
+}
+
 func hardwareRandom(ctx context.Context, batch *Batch) error {
-	device, err := os.OpenFile("/dev/hwrng", os.O_RDONLY|unix.O_NONBLOCK, 0)
+	device, err := openDevice("/dev/hwrng", "/sys/class/misc/hw_random", os.O_RDONLY)
 	if err != nil {
 		return err
 	}
 
 	defer device.Close()
 
-	info, err := device.Stat()
-	if err != nil {
-		return err
+	remaining := batch[:]
+
+	for attempt := 0; len(remaining) > 0 && attempt < 96; attempt++ {
+		err = ctx.Err()
+		if err != nil {
+			return err
+		}
+
+		count, err := unix.Read(int(device.Fd()), remaining)
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
+			time.Sleep(time.Millisecond)
+
+			continue
+		}
+
+		if err != nil {
+			return err
+		}
+
+		if count == 0 {
+			return io.ErrUnexpectedEOF
+		}
+
+		remaining = remaining[count:]
 	}
 
-	if info.Mode()&os.ModeCharDevice == 0 {
-		return errors.New("hwrng is not a character device")
+	if len(remaining) != 0 {
+		return ErrUnavailable
 	}
 
-	deadline, valid := ctx.Deadline()
-	if valid {
-		_ = device.SetReadDeadline(deadline)
-	}
-
-	_, err = io.ReadFull(device, batch[:])
-
-	return err
+	return nil
 }
 
 func tpmRandom(path string) func(context.Context, *Batch) error {
 	return func(ctx context.Context, batch *Batch) error {
-		device, err := os.OpenFile(path, os.O_RDWR, 0)
+		class := "tpm"
+
+		if strings.HasPrefix(path, "/dev/tpmrm") {
+			class = "tpmrm"
+		}
+
+		identity := "/sys/class/" + class + "/" + strings.TrimPrefix(path, "/dev/")
+
+		device, err := openDevice(path, identity, os.O_RDWR)
 		if err != nil {
 			return err
 		}
 
 		defer device.Close()
+
+		// Linux TPM nonblocking writes queue a command asynchronously.
+		err = unix.SetNonblock(int(device.Fd()), false)
+		if err != nil {
+			return err
+		}
 
 		return getRandom(ctx, device, batch)
-	}
-}
-
-func referenceClock() (int64, error) {
-	return clockTime(unix.CLOCK_MONOTONIC_RAW)
-}
-
-func hardwareClock(path string) func(context.Context, *Batch) error {
-	return func(ctx context.Context, batch *Batch) error {
-		device, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-
-		defer device.Close()
-
-		// Linux FD_TO_CLOCKID for dynamic POSIX clocks.
-		clockID := (^int32(device.Fd()) << 3) | 3
-
-		return compareClocks(ctx, batch, func() (int64, error) {
-			return clockTime(clockID)
-		})
-	}
-}
-
-func clockTime(clockID int32) (int64, error) {
-	var stamp unix.Timespec
-
-	err := unix.ClockGettime(clockID, &stamp)
-	if err != nil {
-		return 0, err
-	}
-
-	return stamp.Nano(), nil
-}
-
-func telemetry(path string) func(context.Context, *Batch) error {
-	return func(ctx context.Context, batch *Batch) error {
-		file, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-
-		defer file.Close()
-
-		var buffer [64]byte
-
-		ticker := time.NewTicker(20 * time.Millisecond)
-		defer ticker.Stop()
-
-		for index := range len(batch) / 8 {
-			if index > 0 {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-ticker.C:
-				}
-			}
-
-			count, err := file.ReadAt(buffer[:], 0)
-			if err != nil && !errors.Is(err, io.EOF) {
-				return err
-			}
-
-			value, err := strconv.ParseInt(strings.TrimSpace(string(buffer[:count])), 10, 64)
-			if err != nil {
-				return fmt.Errorf("invalid sensor value from %s", path)
-			}
-
-			batch.put(index, value)
-		}
-
-		return nil
 	}
 }

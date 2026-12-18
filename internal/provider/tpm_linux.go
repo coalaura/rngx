@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 )
 
 // TPM2_GetRandom (no sessions) can return fewer bytes than requested. Each
@@ -15,7 +16,10 @@ func getRandom(ctx context.Context, device io.ReadWriter, batch *Batch) error {
 
 	var reply [12 + len(batch)]byte
 
+	defer clear(reply[:])
+
 	remaining := batch[:]
+	retries := 0
 
 	for len(remaining) > 0 {
 		err := ctx.Err()
@@ -44,6 +48,18 @@ func getRandom(ctx context.Context, device io.ReadWriter, batch *Batch) error {
 		}
 
 		status := binary.BigEndian.Uint32(reply[6:])
+		// TPM_RC_YIELDED, TPM_RC_TESTING and TPM_RC_RETRY.
+		if status == 0x908 || status == 0x90a || status == 0x922 {
+			if retries >= 3 {
+				return ErrUnavailable
+			}
+
+			retries++
+			time.Sleep(time.Millisecond)
+
+			continue
+		}
+
 		if status != 0 {
 			return fmt.Errorf("TPM2_GetRandom returned 0x%x", status)
 		}

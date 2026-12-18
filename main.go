@@ -43,7 +43,7 @@ func command(output io.Writer) *cli.Command {
 	return &cli.Command{
 		Name:            "rngx",
 		Usage:           "Write random bytes to stdout",
-		Description:     "Secure mode combines OS randomness and healthy local samples using SHA3-256, HKDF-SHA-256 and HMAC_DRBG. Physical mode depends entirely on the hardware and its drivers. Health checks cannot establish unpredictability.",
+		Description:     "Secure mode combines OS randomness and SHA3-256 conditioned local samples using HMAC_DRBG-SHA-256. Physical mode depends entirely on the hardware and its drivers. Health checks cannot establish unpredictability.",
 		Writer:          os.Stderr,
 		ErrWriter:       os.Stderr,
 		HideHelpCommand: true,
@@ -90,13 +90,14 @@ func command(output io.Writer) *cli.Command {
 				return err
 			}
 
-			sources := provider.Discover()
+			sources := provider.DiscoverContext(ctx)
 
 			if command.Bool("sources") {
 				results := provider.Collect(ctx, sources)
+				provider.Clear(results)
 
 				for index := range results {
-					report(results[index].Source, results[index].Err)
+					report(results[index].Status)
 				}
 
 				return ctx.Err()
@@ -141,12 +142,15 @@ func outputEncoder(output io.Writer, encoding string) (io.WriteCloser, error) {
 	}
 }
 
-func report(source provider.Source, err error) {
-	if err != nil {
-		log.Warnf("%s [%s, %s]: skipped: %v\n", source.Name, source.Kind, source.Group, err)
+func report(status provider.Status) {
+	source := status.Source
+	detail := fmt.Sprintf("%q [%s, group=%s, samples=%d, duration=%s] %s", source.Name, source.Kind, source.Group, status.Samples, status.Duration, status.Method)
+
+	if status.Err != nil {
+		log.Warnf("%s: skipped: %v\n", detail, status.Err)
 
 		return
 	}
 
-	log.Infof("%s [%s, %s]: passed\n", source.Name, source.Kind, source.Group)
+	log.Infof("%s: passed\n", detail)
 }
