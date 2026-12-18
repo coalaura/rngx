@@ -32,14 +32,46 @@ func TestHealthBudget(t *testing.T) {
 	// unaligned comparisons. Landmark selection fixes six bits.
 	bound += volume * (2*replayBlocks + 512) * 2 / math.Exp2(122)
 
-	durations := float64(1 << 30)
-	timing := durations * math.Pow(0.875, timerRun-1)
-	timing += durations / 512 * binomialTail(511, 0.875, timerMatches-1)
+	t.Logf("hardware union bound %.3g", bound)
 
-	t.Logf("hardware union bound %.3g, timing run + proportion %.3g", bound, timing)
-
-	if !(bound < 1e-6 && timing < 1e-6) {
+	if !(bound < 1e-6) {
 		t.Fatal("cumulative false positive budget exceeded")
+	}
+
+	// Per source per TiB at the normal reseed cadence, including startup.
+	// IID diagnostic references, not claims about the underlying clocks.
+	// The activity floor, read failures and replay policy are separate.
+	models := map[int]float64{threadSamples: 0.125, cachedSamples: 0.5, schedulerSamples: 0.75, memorySamples: 0.875, jitterSamples: 0.875}
+
+	for count, probability := range models {
+		series := float64(1<<20 + 1)
+		durations := series * float64(count)
+
+		run, mode := timingLimits(count)
+		width := min(count, 512)
+
+		if run > width || mode > width || mode <= width/2 {
+			t.Fatal("invalid timing cutoffs", count, run, mode)
+		}
+
+		// A modal fault implicates at least mode anchors; bound the
+		// expected number of implicated positions, then divide by mode.
+		timing := durations * math.Pow(probability, float64(run-1))
+		timing += durations / float64(mode) * binomialTail(width-1, probability, mode-1)
+		timing += math.Ceil(durations/512) * binomialTail(511, probability, timerMatches-1)
+
+		// Two values determine a line; lag values determine a period.
+		timing += series * math.Pow(probability, float64(count-2))
+
+		for lag := 1; lag <= count/2; lag++ {
+			timing += series * math.Pow(probability, float64(count-lag))
+		}
+
+		t.Logf("n=%d pmax=%g timing union bound %.3g", count, probability, timing)
+
+		if !(timing < 1e-6) {
+			t.Fatal("cumulative timing budget exceeded")
+		}
 	}
 }
 
@@ -561,6 +593,95 @@ func TestTimingHealth(t *testing.T) {
 		} else if !errors.Is(err, errTimer) {
 			t.Errorf("%s: %v", pattern, err)
 		}
+	}
+}
+
+func TestShortTiming(t *testing.T) {
+	counts := []int{threadSamples, cachedSamples, schedulerSamples}
+
+	for _, count := range counts {
+		var (
+			state history
+			stamp uint64
+		)
+
+		deltas := make([]uint64, count)
+		method := "test counter"
+
+		observe := func(ctx context.Context, result *Result) error {
+			result.Method = method
+			index := 0
+
+			read := func() uint64 {
+				return stamp
+			}
+
+			return measure(ctx, result, read, count, func() {
+				stamp += deltas[index]
+				index++
+			})
+		}
+
+		check := func(want error) {
+			t.Helper()
+
+			result := Result{Source: Source{Kind: Observation, observe: observe}}
+
+			err := state.collect(t.Context(), &result)
+			if !errors.Is(err, want) {
+				t.Fatalf("n=%d: %v, want %v", count, err, want)
+			}
+		}
+
+		for index := range deltas {
+			deltas[index] = 7
+
+			if index%16 == 0 {
+				deltas[index] += uint64(index + 1)
+			}
+		}
+
+		check(ErrInactive)
+
+		for index := range deltas {
+			deltas[index] = uint64(1 + index*index)
+		}
+
+		check(nil)
+
+		if state.timing.tests.size != 2*count%512 {
+			t.Fatal("lost continuous state")
+		}
+
+		method += ", 2x"
+		deltas[0]++
+		check(nil)
+
+		if state.timing.tests.size != count {
+			t.Fatal("retained incompatible measurements")
+		}
+
+		// Neither half alone reaches the run cutoff. A continuous test
+		// must notice a run straddling two compatible reads.
+		run, _ := timingLimits(count)
+
+		for index := range run / 2 {
+			deltas[count-index-1] = 17
+		}
+
+		check(nil)
+
+		for index := range run - run/2 {
+			deltas[index] = 17
+		}
+
+		check(ErrInactive)
+
+		for index := range deltas {
+			deltas[index] = uint64(index%3 + 1)
+		}
+
+		check(ErrQuarantined)
 	}
 }
 

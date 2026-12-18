@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+// Reporting floor only. Even larger samples are descriptive, not an
+// estimate of independent entropy.
+const assessmentFloor = 32
+
 type rawSeries struct {
 	Name    string
 	Method  string
@@ -29,6 +33,7 @@ type reading struct {
 
 type capture struct {
 	stream    chan reading
+	lanes     []capture
 	truncated atomic.Bool
 }
 
@@ -194,6 +199,10 @@ func TestRawCollectors(t *testing.T) {
 			values := trial.Values
 			current[trial.Name] = values
 
+			if len(values) < assessmentFloor {
+				trial.Failure = "insufficient samples " + trial.Failure
+			}
+
 			if len(values) < 2 {
 				t.Logf("start=%d %s %s n=%d %s", restart, trial.Name, trial.Method, len(values), trial.Failure)
 
@@ -206,7 +215,7 @@ func TestRawCollectors(t *testing.T) {
 			t.Logf("start=%d %s %s n=%d marginal-log2(1/pmax)=%.3f lag1=%.3f peak-match=%.3f@%d %s", restart, trial.Name, trial.Method, len(values), empiricalMinEntropy(values), auto, peak, period, trial.Failure)
 
 			prior := previous[trial.Name]
-			if len(prior) > 1 {
+			if min(len(prior), len(values)) >= assessmentFloor {
 				t.Logf("%s restart n=%d match=%.3f r=%.3f", trial.Name, min(len(values), len(prior)), agreement(values, prior), correlation(values, prior))
 			}
 
@@ -246,10 +255,26 @@ func rawTrial(ctx context.Context) []rawSeries {
 		tap := &captures[index]
 		tap.stream = make(chan reading, limit)
 
+		if source.bursts {
+			tap.lanes = make([]capture, 7)
+
+			for lane := range tap.lanes {
+				tap.lanes[lane].stream = make(chan reading, limit)
+			}
+		}
+
 		if source.Kind == Observation {
 			sources[index].observe = func(ctx context.Context, result *Result) error {
 				result.trace = func(first int64, rest []byte) {
-					tap.offer(time.Since(start), nativeObservation(result.Method, first, rest))
+					elapsed := time.Since(start)
+
+					if source.bursts {
+						tap.offerBurst(elapsed, first, rest)
+
+						return
+					}
+
+					tap.offer(elapsed, nativeObservation(result.Method, first, rest))
 				}
 
 				return source.observe(ctx, result)
@@ -289,35 +314,64 @@ func rawTrial(ctx context.Context) []rawSeries {
 	results := registry.Collect(ctx, sources)
 	defer Clear(results)
 
-	series := make([]rawSeries, len(captures))
+	series := make([]rawSeries, 0, len(captures))
 
 	for index := range captures {
-		stream := captures[index].stream
+		tap := &captures[index]
 		result := &results[index]
-		trial := &series[index]
+		name := result.Source.Name
 
-		trial.Name = result.Source.Name
-		trial.Method = result.Method
+		if len(tap.lanes) == 0 {
+			series = append(series, tap.series(name, result))
 
-		if result.Err != nil {
-			trial.Failure = result.Err.Error()
+			continue
 		}
 
-		if captures[index].truncated.Load() {
-			trial.Failure += " truncated capture"
+		series = append(series, tap.series(name+"/poll-total", result))
+		labels := []string{"interval-ns", "fluctuation-ns", "poll-ns", "reads", "writes", "read-ms", "write-ms"}
+
+		if result.Source.Group == "network" {
+			labels = []string{"interval-ns", "fluctuation-ns", "poll-ns", "rx-packets", "tx-packets", "rx-bytes", "tx-bytes"}
 		}
 
-		trial.Values = make([]int64, len(stream))
-		trial.Times = make([]time.Duration, len(trial.Values))
-
-		for position := range trial.Values {
-			item := <-stream
-			trial.Times[position] = item.elapsed
-			trial.Values[position] = item.value
+		for lane, label := range labels {
+			series = append(series, tap.lanes[lane].series(name+"/"+label, result))
 		}
 	}
 
 	return series
+}
+
+func (tap *capture) offerBurst(elapsed time.Duration, total int64, record []byte) {
+	tap.offer(elapsed, total)
+
+	for lane := range len(record) / 8 {
+		tap.lanes[lane].offer(elapsed, int64(binary.LittleEndian.Uint64(record[lane*8:])))
+	}
+}
+
+func (tap *capture) series(name string, result *Result) rawSeries {
+	trial := rawSeries{Name: name, Method: result.Method}
+
+	if result.Err != nil {
+		trial.Failure = result.Err.Error()
+	}
+
+	if tap.truncated.Load() {
+		trial.Failure += " truncated capture"
+	}
+
+	trial.Values = make([]int64, len(tap.stream))
+	trial.Times = make([]time.Duration, len(trial.Values))
+
+	for position := range trial.Values {
+		item := <-tap.stream
+
+		trial.Times[position] = item.elapsed
+		trial.Values[position] = item.value
+	}
+
+	return trial
 }
 
 func TestBoundedCapture(t *testing.T) {
@@ -384,7 +438,7 @@ func logOverlap(t *testing.T, trial *rawSeries, peers []rawSeries) {
 		}
 
 		score, overlap := alignedCorrelation(trial, peer, bin)
-		if overlap < 3 || math.IsNaN(score) {
+		if overlap < assessmentFloor || math.IsNaN(score) {
 			continue
 		}
 
@@ -401,7 +455,7 @@ func logOverlap(t *testing.T, trial *rawSeries, peers []rawSeries) {
 	if compared > 0 {
 		t.Logf("%s aligned peers=%d strongest=%s r=%.3f shared bins=%d width=%s", trial.Name, compared, name, best, count, width)
 	} else if len(peers) > 0 {
-		t.Logf("%s no varying peer with >=3 shared bins", trial.Name)
+		t.Logf("%s insufficient overlap or variation (need >=%d shared bins)", trial.Name, assessmentFloor)
 	}
 }
 

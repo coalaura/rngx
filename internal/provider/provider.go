@@ -33,6 +33,8 @@ type Source struct {
 	Read     func(context.Context, *Batch) error
 	observe  func(context.Context, *Result) error
 	nextPoll func() time.Time
+	pollKey  string
+	bursts   bool
 }
 
 // Batch is one hardware transaction unit. Observations use variable records.
@@ -48,7 +50,8 @@ type Status struct {
 
 type Result struct {
 	Status
-	Data []byte
+	Data   []byte
+	timing *timingHistory
 	// Optional synchronous diagnostic tap. The record is borrowed.
 	trace func(int64, []byte)
 }
@@ -61,6 +64,7 @@ type response struct {
 
 type poll struct {
 	device   string
+	state    *history
 	next     time.Time
 	attempts int
 }
@@ -177,9 +181,13 @@ func (registry *Registry) Collect(ctx context.Context, sources []Source) []Resul
 			active = make(map[string]bool, sensorWorkers)
 		}
 
-		queue[index].device = source.Group
+		queue[index].device = source.pollKey
 
-		if source.Group == "" {
+		if queue[index].device == "" {
+			queue[index].device = source.Group
+		}
+
+		if queue[index].device == "" {
 			queue[index].device = source.Name
 		}
 
@@ -194,6 +202,10 @@ func (registry *Registry) Collect(ctx context.Context, sources []Source) []Resul
 		pending++
 		results[index].Err = nil
 		state := registry.acquire(sources[index].Name, device)
+
+		if sources[index].bursts {
+			queue[index].state = state
+		}
 
 		go registry.collectOne(ctx, state, index, sources[index], device, replies)
 
@@ -218,6 +230,12 @@ func (registry *Registry) Collect(ctx context.Context, sources []Source) []Resul
 			}
 
 			job := &queue[index]
+			if regular == 0 && sources[index].bursts && job.attempts > 0 {
+				job.next = time.Time{}
+
+				continue
+			}
+
 			if !launch(index, job.device) {
 				break
 			}
@@ -267,6 +285,12 @@ func (registry *Registry) Collect(ctx context.Context, sources []Source) []Resul
 				delete(active, queue[index].device)
 				queue[index].next = reply.next
 				reply.result.Duration += results[index].Duration
+
+				if sources[index].bursts {
+					results[index].mergeBurst(&reply.result)
+
+					continue
+				}
 			}
 
 			results[index] = reply.result
@@ -281,6 +305,14 @@ func (registry *Registry) Collect(ctx context.Context, sources []Source) []Resul
 
 	for index := range results {
 		result := &results[index]
+		if result.Source.bursts && result.Data != nil {
+			result.Err = queue[index].state.finishSeries(ctx, result.Data)
+			if result.Err != nil {
+				clear(result.Data)
+				result.Data = nil
+			}
+		}
+
 		if result.Err != nil || result.Data != nil {
 			continue
 		}
@@ -294,6 +326,33 @@ func (registry *Registry) Collect(ctx context.Context, sources []Source) []Resul
 	}
 
 	return results
+}
+
+// Only the receiver owns the accumulated buffer. A cancelled worker can
+// finish late without racing Clear or writing into an accepted series.
+func (result *Result) mergeBurst(next *Result) {
+	if errors.Is(next.Err, ErrInactive) && result.Samples > 0 {
+		result.Duration = next.Duration
+
+		return
+	}
+
+	if next.Err != nil {
+		clear(result.Data)
+		*result = *next
+
+		return
+	}
+
+	if result.Data == nil {
+		result.Data = make([]byte, 0, maxPolls*len(next.Data))
+	}
+
+	result.Method = next.Method
+	result.Duration = next.Duration
+	result.Samples += next.Samples
+	result.Data = append(result.Data, next.Data...)
+	clear(next.Data)
 }
 
 // Prefer untried channels, then rotate among equally ready retries.
@@ -339,9 +398,13 @@ func (registry *Registry) collectOne(ctx context.Context, state *history, index 
 	if state == nil {
 		result.Err = ErrUnavailable
 	} else {
-		result.Err = state.collect(ctx, result)
+		if source.bursts {
+			result.Err = state.observe(ctx, result)
+		} else {
+			result.Err = state.collect(ctx, result)
+		}
 
-		if source.nextPoll != nil && errors.Is(result.Err, ErrInactive) {
+		if source.nextPoll != nil && (errors.Is(result.Err, ErrInactive) || source.bursts && result.Err == nil) {
 			reply.next = source.nextPoll()
 		}
 

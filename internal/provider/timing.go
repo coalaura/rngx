@@ -14,11 +14,17 @@ import (
 const (
 	jitterSamples = 1024
 	memorySamples = 512
-	// At most 2^30 durations per timing source per TiB at the normal
-	// reseed cadence. Diagnostic IID reference p=7/8 (TestHealthBudget).
+	cachedSamples = 128
+	// Continuous limits, including across compatible short measurements.
 	timerRun     = 280
 	timerMatches = 495
 )
+
+type timingHistory struct {
+	method string
+	count  int
+	tests  healthTests
+}
 
 type cacheSizes struct {
 	first  int
@@ -193,11 +199,24 @@ func measure(ctx context.Context, result *Result, read func() uint64, count int,
 func measureChecked(ctx context.Context, result *Result, read func() uint64, count int, work func() bool) error {
 	result.Data = make([]byte, 0, count*8)
 
+	history := result.timing
+	if history == nil {
+		history = new(timingHistory)
+	}
+
+	// The method includes the counter and adaptive work multiplier.
+	if history.method != result.Method || history.count != count {
+		*history = timingHistory{method: result.Method, count: count}
+	}
+
+	runLimit, modeLimit := timingLimits(count)
+
 	var (
-		tests      healthTests
-		previous   int64
-		difference int64
-		active     int
+		previous     int64
+		difference   int64
+		active       int
+		linear       = true
+		concentrated bool
 	)
 
 	for index := range count {
@@ -221,14 +240,18 @@ func measureChecked(ctx context.Context, result *Result, read func() uint64, cou
 		delta := int64(end - start)
 		result.sample(delta)
 
-		// Very permissive diagnostic reference p=7/8. Test measured
-		// durations, before hashing and without trimming outliers.
-		if delta < 0 || !tests.accept(uint64(delta), timerRun, timerMatches) {
+		if delta < 0 || !history.tests.accept(uint64(delta), timerRun, timerMatches) {
 			return errTimer
 		}
 
+		concentrated = concentrated || history.tests.run >= runLimit
+
 		second := delta - previous
+
 		third := second - difference
+		if index >= 2 && third != 0 {
+			linear = false
+		}
 
 		if index >= 2 && delta != 0 && second != 0 && third != 0 {
 			active++
@@ -238,15 +261,81 @@ func measureChecked(ctx context.Context, result *Result, read func() uint64, cou
 		difference = second
 	}
 
-	if active == 0 || periodic(result.Data) {
+	if count < threadSamples {
+		return ErrInactive
+	}
+
+	if linear || periodic(result.Data) {
 		return errTimer
 	}
 
-	if active < count/32 {
+	if concentrated || active < count/32 || dominantDuration(result.Data, 8, modeLimit) {
 		return ErrInactive
 	}
 
 	return nil
+}
+
+// Short series cannot support the continuous p=7/8 limits on their own.
+// Use stricter diagnostic reference models (TestHealthBudget) to withhold
+// a low-variation series, never to quarantine a working but quiet source.
+func timingLimits(count int) (int, int) {
+	switch {
+	case count >= memorySamples:
+		return timerRun, 497
+	case count >= schedulerSamples:
+		return 131, 240
+	case count >= cachedSamples:
+		return 54, 107
+	default:
+		return 18, 24
+	}
+}
+
+// All cutoffs require a strict majority. Vote then verify so an outlier
+// at the window anchor cannot mask an otherwise nearly constant timer.
+func dominantDuration(data []byte, stride, cutoff int) bool {
+	for len(data) > 0 {
+		size := min(len(data), 512*stride)
+		window := data[:size]
+		data = data[size:]
+
+		var (
+			candidate uint64
+			votes     int
+			matches   int
+		)
+
+		for offset := 0; offset < size; offset += stride {
+			value := binary.LittleEndian.Uint64(window[offset:])
+
+			if votes == 0 {
+				candidate = value
+			}
+
+			if value == candidate {
+				votes++
+			} else {
+				votes--
+			}
+		}
+
+		if votes < 2*cutoff-(size+stride-1)/stride {
+			continue
+		}
+
+		for offset := 0; offset < size; offset += stride {
+			if binary.LittleEndian.Uint64(window[offset:]) == candidate {
+				matches++
+			}
+		}
+
+		if matches >= cutoff {
+			return true
+		}
+	}
+
+	return false
 }
 
 func periodic(data []byte) bool {
@@ -277,10 +366,7 @@ func clockComparison(ctx context.Context, result *Result) error {
 
 	origin := time.Now()
 
-	var (
-		baseline int64
-		changed  bool
-	)
+	var baseline int64
 
 	for index := range 128 {
 		err := ctx.Err()
@@ -307,11 +393,11 @@ func clockComparison(ctx context.Context, result *Result) error {
 			baseline = phase
 		}
 
-		changed = changed || phase != baseline
 		result.sample(midpoint, phase-baseline, end-start, start-before)
 	}
 
-	if !changed {
+	_, modeLimit := timingLimits(result.Samples)
+	if dominantDuration(result.Data[8:], 32, modeLimit) {
 		return ErrInactive
 	}
 

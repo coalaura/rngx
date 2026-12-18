@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -175,6 +176,141 @@ func TestActivityHealth(t *testing.T) {
 			t.Fatal(index, err)
 		}
 	}
+}
+
+func TestCachedUnavailable(t *testing.T) {
+	var registry Registry
+
+	reason := errors.New("preadv2 NOWAIT unavailable")
+	results := registry.Collect(t.Context(), []Source{cachedSource(reason)})
+	result := results[0]
+
+	if result.Source.Name != "storage:cached-read" || !errors.Is(result.Err, ErrUnavailable) || !errors.Is(result.Err, reason) || result.Data != nil {
+		t.Fatal(result)
+	}
+}
+
+func TestActivitySeries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var registry Registry
+
+		values := []uint64{10, 12, 12, 17, 1, 4, 8}
+		index := 0
+		probe := &activity{name: "disk", group: "storage", device: "disk:1"}
+
+		probe.read = func() (counters, error) {
+			value := values[min(index, len(values)-1)]
+			index++
+
+			return counters{value, 0, value * 10, 0}, nil
+		}
+
+		sibling := func(context.Context, *Result) error {
+			time.Sleep(6 * time.Millisecond)
+
+			return ErrInactive
+		}
+
+		start := time.Now()
+		sources := []Source{probe.source(), {Name: "sibling", Kind: Observation, observe: sibling}}
+		tap := capture{stream: make(chan reading, maxPolls), lanes: make([]capture, 7)}
+
+		for lane := range tap.lanes {
+			tap.lanes[lane].stream = make(chan reading, maxPolls)
+		}
+
+		sources[0].observe = func(ctx context.Context, result *Result) error {
+			result.trace = func(total int64, record []byte) {
+				tap.offerBurst(time.Since(start), total, record)
+			}
+
+			return probe.observe(ctx, result)
+		}
+
+		results := registry.Collect(t.Context(), sources)
+		defer Clear(results)
+
+		result := results[0]
+		if time.Since(start) != 6*time.Millisecond || result.Err != nil || result.Samples != 4 || len(result.Data) != 4*56 {
+			t.Fatalf("elapsed=%v samples=%d err=%v", time.Since(start), result.Samples, result.Err)
+		}
+
+		// Idle poll doubles the spacing. The reset starts a new interval
+		// without losing the completed prefix or bridging the discontinuity.
+		expected := [][7]int64{{500000, 0, 500000, 2, 0, 20, 0}, {1500000, 1000000, 1000000, 5, 0, 50, 0}, {500000, 0, 500000, 3, 0, 30, 0}, {500000, 0, 500000, 4, 0, 40, 0}}
+
+		for event, record := range expected {
+			for lane, want := range record {
+				got := int64(binary.LittleEndian.Uint64(result.Data[event*56+lane*8:]))
+				if got != want {
+					t.Fatalf("event %d lane %d: %d != %d", event, lane, got, want)
+				}
+			}
+		}
+
+		if len(tap.stream) <= result.Samples {
+			t.Fatal("missing idle polls")
+		}
+
+		for lane := range tap.lanes {
+			series := tap.lanes[lane].series("disk", &result)
+			if len(series.Values) != len(expected) {
+				t.Fatal("incomplete event series", series)
+			}
+
+			for event, value := range series.Values {
+				if value != expected[event][lane] {
+					t.Fatal("incorrect event capture", series)
+				}
+			}
+		}
+	})
+}
+
+func TestActivityPollIdentity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var registry Registry
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+
+		slow := &activity{name: "slow", group: "network", device: "nic:1"}
+
+		slow.read = func() (counters, error) {
+			close(started)
+			<-release
+
+			return counters{}, nil
+		}
+
+		fast := &activity{name: "fast", group: "network", device: "nic:2"}
+
+		fast.read = func() (counters, error) {
+			<-started
+			cancel()
+
+			return counters{}, nil
+		}
+
+		start := time.Now()
+		results := registry.Collect(ctx, []Source{slow.source(), fast.source()})
+
+		if !time.Now().Equal(start) || !errors.Is(results[0].Err, context.Canceled) {
+			t.Fatal("stalled peer blocked independent poll", results)
+		}
+
+		alias := slow.source()
+		alias.Name = "alias"
+
+		result := registry.Collect(t.Context(), []Source{alias})[0]
+		if !errors.Is(result.Err, ErrUnavailable) {
+			t.Fatal("in-flight device was not reserved", result.Err)
+		}
+	})
 }
 
 func TestActivityFailures(t *testing.T) {

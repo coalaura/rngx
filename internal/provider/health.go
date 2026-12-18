@@ -34,6 +34,7 @@ type history struct {
 	failure           error
 	ready             bool
 	tests             healthTests
+	timing            timingHistory
 	oneBits, zeroBits uint64
 	windowOnes        int
 	longOnes, windows int
@@ -64,35 +65,76 @@ type healthTests struct {
 	run, matches, size int
 }
 
-func (state *history) collect(ctx context.Context, result *Result) error {
+func (state *history) observe(ctx context.Context, result *Result) error {
 	if state.failure != nil {
 		return state.failure
 	}
 
+	if result.Source.observe == nil {
+		return ErrUnavailable
+	}
+
+	result.timing = &state.timing
+	err := result.Source.observe(ctx, result)
+	result.timing = nil
+
+	if errors.Is(err, errTimer) {
+		return state.fail(err)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if result.Samples == 0 || len(result.Data) == 0 {
+		return ErrInactive
+	}
+
+	return nil
+}
+
+// Repeated bursts within a series are legitimate. Check replay once,
+// on the same complete series that will go to the conditioner.
+func (state *history) finishSeries(ctx context.Context, data []byte) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	if !state.mu.TryLock() {
+		return ErrUnavailable
+	}
+
+	defer state.mu.Unlock()
+
+	return state.checkSeries(data)
+}
+
+func (state *history) checkSeries(data []byte) error {
+	if state.failure != nil {
+		return state.failure
+	}
+
+	if !state.observations.remember(data, 256) {
+		return state.fail(errors.New("replayed observations"))
+	}
+
+	return nil
+}
+
+func (state *history) collect(ctx context.Context, result *Result) error {
 	source := result.Source
 	if source.Kind == Observation {
-		if source.observe == nil {
-			return ErrUnavailable
-		}
-
-		err := source.observe(ctx, result)
-		if errors.Is(err, errTimer) {
-			return state.fail(err)
-		}
-
+		err := state.observe(ctx, result)
 		if err != nil {
 			return err
 		}
 
-		if result.Samples == 0 || len(result.Data) == 0 {
-			return ErrInactive
-		}
+		return state.checkSeries(result.Data)
+	}
 
-		if !state.observations.remember(result.Data, 256) {
-			return state.fail(errors.New("replayed observations"))
-		}
-
-		return nil
+	if state.failure != nil {
+		return state.failure
 	}
 
 	if source.Read == nil {
