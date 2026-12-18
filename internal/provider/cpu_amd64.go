@@ -1,12 +1,6 @@
 package provider
 
-import (
-	"context"
-	"encoding/binary"
-	"runtime"
-
-	"golang.org/x/sys/cpu"
-)
+import "golang.org/x/sys/cpu"
 
 func cpuid(leaf uint32) (eax, ebx, ecx, edx uint32)
 
@@ -53,36 +47,4 @@ func counter() (string, func() uint64) {
 	}
 
 	return portableCounter()
-}
-
-func instruction(supported bool, read func() (uint64, bool)) func(context.Context, *Batch) error {
-	return func(ctx context.Context, batch *Batch) error {
-		if !supported {
-			return ErrUnavailable
-		}
-
-		for index := range len(batch) / 8 {
-			for attempt := 0; ; attempt++ {
-				err := ctx.Err()
-				if err != nil {
-					return err
-				}
-
-				value, valid := read()
-				if valid {
-					binary.LittleEndian.PutUint64(batch[index*8:], value)
-
-					break
-				}
-
-				if attempt >= 1023 {
-					return ErrUnavailable
-				}
-
-				runtime.Gosched()
-			}
-		}
-
-		return nil
-	}
 }

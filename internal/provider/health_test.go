@@ -589,7 +589,11 @@ func TestPointerCycle(t *testing.T) {
 }
 
 func BenchmarkRawTiming(b *testing.B) {
-	for _, source := range appendTiming(nil) {
+	benchmarkTiming(b, appendTiming(nil))
+}
+
+func benchmarkTiming(b *testing.B, sources []Source) {
+	for _, source := range sources {
 		b.Run(source.Name, func(b *testing.B) {
 			b.ReportAllocs()
 
@@ -609,7 +613,7 @@ func BenchmarkRawTiming(b *testing.B) {
 
 				samples += result.Samples
 
-				if source.Group == "cpu-timing" {
+				if source.Group == "cpu-timing" || source.Group == "storage" {
 					for offset := 8; offset < len(result.Data); offset += 8 {
 						if binary.LittleEndian.Uint64(result.Data[offset:]) != binary.LittleEndian.Uint64(result.Data[offset-8:]) {
 							changed++
@@ -623,7 +627,7 @@ func BenchmarkRawTiming(b *testing.B) {
 			b.ReportMetric(float64(samples)/b.Elapsed().Seconds(), "samples/s")
 			b.ReportMetric(100*float64(rejected)/float64(b.N), "reject-%")
 
-			if source.Group == "cpu-timing" && samples > b.N {
+			if (source.Group == "cpu-timing" || source.Group == "storage") && samples > b.N {
 				b.ReportMetric(100*float64(changed)/float64(samples-b.N), "changed-%")
 			}
 		})

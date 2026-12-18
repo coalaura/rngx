@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,6 +27,11 @@ type reading struct {
 	value   int64
 }
 
+type capture struct {
+	stream    chan reading
+	truncated atomic.Bool
+}
+
 type pairedStats struct {
 	count         int
 	meanLeft      float64
@@ -33,6 +39,14 @@ type pairedStats struct {
 	varianceLeft  float64
 	varianceRight float64
 	covariance    float64
+}
+
+func (tap *capture) offer(elapsed time.Duration, value int64) {
+	select {
+	case tap.stream <- reading{elapsed, value}:
+	default:
+		tap.truncated.Store(true)
+	}
 }
 
 func (stats *pairedStats) add(first, second float64) {
@@ -216,7 +230,8 @@ func TestRawCollectors(t *testing.T) {
 // and only consume the completed prefix, without waiting for a close.
 func rawTrial(ctx context.Context) []rawSeries {
 	sources := DiscoverContext(ctx)
-	streams := make([]chan reading, len(sources))
+	captures := make([]capture, len(sources))
+
 	start := time.Now()
 	sensors := false
 
@@ -228,13 +243,13 @@ func rawTrial(ctx context.Context) []rawSeries {
 			limit = maxPolls
 		}
 
-		stream := make(chan reading, limit)
-		streams[index] = stream
+		tap := &captures[index]
+		tap.stream = make(chan reading, limit)
 
 		if source.Kind == Observation {
 			sources[index].observe = func(ctx context.Context, result *Result) error {
 				result.trace = func(first int64, rest []byte) {
-					stream <- reading{time.Since(start), nativeObservation(result.Method, first, rest)}
+					tap.offer(time.Since(start), nativeObservation(result.Method, first, rest))
 				}
 
 				return source.observe(ctx, result)
@@ -246,7 +261,7 @@ func rawTrial(ctx context.Context) []rawSeries {
 					elapsed := time.Since(start)
 
 					for _, value := range batch {
-						stream <- reading{elapsed, int64(value)}
+						tap.offer(elapsed, int64(value))
 					}
 				}
 
@@ -274,9 +289,10 @@ func rawTrial(ctx context.Context) []rawSeries {
 	results := registry.Collect(ctx, sources)
 	defer Clear(results)
 
-	series := make([]rawSeries, len(streams))
+	series := make([]rawSeries, len(captures))
 
-	for index, stream := range streams {
+	for index := range captures {
+		stream := captures[index].stream
 		result := &results[index]
 		trial := &series[index]
 
@@ -285,6 +301,10 @@ func rawTrial(ctx context.Context) []rawSeries {
 
 		if result.Err != nil {
 			trial.Failure = result.Err.Error()
+		}
+
+		if captures[index].truncated.Load() {
+			trial.Failure += " truncated capture"
 		}
 
 		trial.Values = make([]int64, len(stream))
@@ -298,6 +318,17 @@ func rawTrial(ctx context.Context) []rawSeries {
 	}
 
 	return series
+}
+
+func TestBoundedCapture(t *testing.T) {
+	tap := capture{stream: make(chan reading, 1)}
+	tap.offer(time.Second, 42)
+	tap.offer(2*time.Second, 43)
+
+	first := <-tap.stream
+	if !tap.truncated.Load() || first.value != 42 || first.elapsed != time.Second {
+		t.Fatal("lost the completed prefix")
+	}
 }
 
 func nativeObservation(method string, first int64, rest []byte) int64 {

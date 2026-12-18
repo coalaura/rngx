@@ -39,7 +39,7 @@ func appendDevices(sources []Source) []Source {
 		}
 	}
 
-	return appendSensors(sources)
+	return appendSensors(appendActivity(sources))
 }
 
 func attribute(path string) string {
@@ -83,7 +83,7 @@ func hardwareSource(driver string) Source {
 		source.Group = "tpm"
 	case name == "hw_random", strings.Contains(name, "virtio"), strings.Contains(name, "hyperv"), strings.Contains(name, "vmware"):
 		source.Group = "virtual-rng"
-	case strings.Contains(name, "rdrand"), strings.Contains(name, "cpu-rng"), strings.Contains(name, "rdseed"):
+	case strings.Contains(name, "rdrand"), strings.Contains(name, "cpu-rng"), strings.Contains(name, "rdseed"), strings.Contains(name, "rndr"):
 		source.Group = "cpu-rng"
 	case driver == "stm32-rng" && (runtime.GOARCH == "arm" || runtime.GOARCH == "arm64") && exclusiveDriver(driver):
 		// Linux stm32-rng returns the SoC RNG data register. Require a

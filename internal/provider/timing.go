@@ -37,7 +37,7 @@ func appendTiming(sources []Source) []Source {
 	last := min(sizes.last*3/4, 12<<20)
 	large := min(max(2*sizes.last, 16<<20), 48<<20)
 
-	return append(sources,
+	sources = append(sources,
 		Source{Name: "execution-jitter", Group: "cpu-timing", Kind: Observation, observe: jitter},
 		Source{Name: "l1-target", Group: "cpu-timing", Kind: Observation, observe: memoryTiming(first, sizes.line)},
 		Source{Name: "l2-target", Group: "cpu-timing", Kind: Observation, observe: memoryTiming(second, sizes.line)},
@@ -45,6 +45,8 @@ func appendTiming(sources []Source) []Source {
 		Source{Name: "large-working-set", Group: "cpu-timing", Kind: Observation, observe: memoryTiming(large, sizes.line)},
 		Source{Name: "clock-comparison", Group: "clock", Kind: Observation, observe: clockComparison},
 	)
+
+	return appendScheduler(sources)
 }
 
 func defaultSizes() cacheSizes {
@@ -181,6 +183,14 @@ func measureAdaptive(ctx context.Context, result *Result, read func() uint64, co
 }
 
 func measure(ctx context.Context, result *Result, read func() uint64, count int, work func()) error {
+	return measureChecked(ctx, result, read, count, func() bool {
+		work()
+
+		return true
+	})
+}
+
+func measureChecked(ctx context.Context, result *Result, read func() uint64, count int, work func() bool) error {
 	result.Data = make([]byte, 0, count*8)
 
 	var (
@@ -197,9 +207,18 @@ func measure(ctx context.Context, result *Result, read func() uint64, count int,
 		}
 
 		start := read()
-		work()
+		valid := work()
+		end := read()
 
-		delta := int64(read() - start)
+		if !valid {
+			return ErrUnavailable
+		}
+
+		if end < start {
+			return errTimer
+		}
+
+		delta := int64(end - start)
 		result.sample(delta)
 
 		// Very permissive diagnostic reference p=7/8. Test measured
