@@ -7,12 +7,17 @@ import (
 	"fmt"
 	"math/bits"
 	"runtime"
+	"strconv"
 	"time"
 )
 
 const (
 	jitterSamples = 1024
 	memorySamples = 512
+	// At most 2^30 durations per timing source per TiB at the normal
+	// reseed cadence. Diagnostic IID reference p=7/8 (TestHealthBudget).
+	timerRun     = 280
+	timerMatches = 495
 )
 
 type cacheSizes struct {
@@ -71,7 +76,7 @@ func jitter(ctx context.Context, result *Result) error {
 
 	state := uint64(1)
 
-	return measure(ctx, result, read, jitterSamples, func() {
+	return measureAdaptive(ctx, result, read, jitterSamples, func() {
 		state = workload(state)
 		runtime.KeepAlive(state)
 	})
@@ -120,12 +125,59 @@ func memoryTiming(size, line int) func(context.Context, *Result) error {
 		method, read := counter()
 		result.Method = fmt.Sprintf("%s, %d KiB walk", method, size>>10)
 
-		return measure(ctx, result, read, memorySamples, func() {
+		return measureAdaptive(ctx, result, read, memorySamples, func() {
 			for range 128 {
 				cursor = links[cursor]
 			}
 		})
 	}
+}
+
+// Measure the effective counter spacing, including read overhead. Scale
+// short operations before collecting a fixed series; never retry a failed
+// series or include the calibration reads in it.
+func measureAdaptive(ctx context.Context, result *Result, read func() uint64, count int, work func()) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	previous := read()
+	spacing := ^uint64(0)
+
+	for range 32 {
+		current := read()
+		if current < previous {
+			return errTimer
+		}
+
+		if current > previous {
+			spacing = min(spacing, current-previous)
+		}
+
+		previous = current
+	}
+
+	work()
+
+	end := read()
+	if end < previous {
+		return errTimer
+	}
+
+	repeats := 1
+
+	for repeats < 8 && (end-previous)/spacing < uint64(32/repeats) {
+		repeats *= 2
+	}
+
+	result.Method = result.Method + ", " + strconv.Itoa(repeats) + "x"
+
+	return measure(ctx, result, read, count, func() {
+		for range repeats {
+			work()
+		}
+	})
 }
 
 func measure(ctx context.Context, result *Result, read func() uint64, count int, work func()) error {
@@ -152,7 +204,7 @@ func measure(ctx context.Context, result *Result, read func() uint64, count int,
 
 		// Very permissive diagnostic reference p=7/8. Test measured
 		// durations, before hashing and without trimming outliers.
-		if delta < 0 || !tests.accept(uint64(delta), 157, 489) {
+		if delta < 0 || !tests.accept(uint64(delta), timerRun, timerMatches) {
 			return errTimer
 		}
 
@@ -167,8 +219,12 @@ func measure(ctx context.Context, result *Result, read func() uint64, count int,
 		difference = second
 	}
 
-	if active < count/32 || periodic(result.Data) {
+	if active == 0 || periodic(result.Data) {
 		return errTimer
+	}
+
+	if active < count/32 {
+		return ErrInactive
 	}
 
 	return nil

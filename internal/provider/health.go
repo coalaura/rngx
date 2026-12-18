@@ -15,6 +15,17 @@ import (
 const (
 	startupBatches = 8
 	freshBatches   = 2
+
+	// Per source: budget < 1e-6 over 4 TiB of IID bytes (about 1 TiB
+	// physical output). TestHealthBudget includes all windows and lanes.
+	byteRun         = 10
+	byteMatches     = 25
+	batchFrequency  = 15
+	batchDeviation  = 100
+	windowDeviation = 288
+	longDeviation   = 576
+
+	replayBlocks = 1024
 )
 
 type history struct {
@@ -24,9 +35,17 @@ type history struct {
 	tests             healthTests
 	oneBits, zeroBits uint64
 	windowOnes        int
-	// Retain fingerprints, not prior hardware output.
-	recent [256][32]byte
-	next   int
+	longOnes, windows int
+	recent            replayWindow
+	landmarks         replayWindow
+}
+
+type fingerprint [16]byte
+
+type replayWindow struct {
+	ring []fingerprint
+	seen map[fingerprint]struct{}
+	next int
 }
 
 type healthTests struct {
@@ -58,7 +77,7 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 			return ErrInactive
 		}
 
-		if !state.remember(result.Data) {
+		if !state.recent.remember(result.Data, 256) {
 			return state.fail(errors.New("replayed observations"))
 		}
 
@@ -117,9 +136,9 @@ func (state *history) fail(err error) error {
 	return state.failure
 }
 
-// SP 800-90B 4.4.1/2, non-binary W=512. For an IID reference model
-// with maximum symbol probability p and alpha=2^-30, use run cutoff
-// 1+ceil(30/-log2(p)) and the upper tail of 1+Binomial(511,p).
+// SP 800-90B 4.4.1/2 style tests, non-binary W=512. For IID maximum
+// symbol probability p, bound each run by p^(repetition-1) and each
+// anchor count by the upper tail of 1+Binomial(511,p).
 // These are diagnostic models, not estimates of source min-entropy.
 func (tests *healthTests) accept(symbol uint64, repetition, proportion int) bool {
 	if symbol != tests.last {
@@ -147,28 +166,33 @@ func (tests *healthTests) accept(symbol uint64, repetition, proportion int) bool
 // cannot see or validate any tests inside the underlying noise source.
 func (state *history) check(batch *Batch) error {
 	var (
-		counts   [256]byte
-		ones     int
-		seenOne  byte
-		seenZero byte
+		counts      [256]byte
+		ones        int
+		seenOne     byte
+		seenZero    byte
+		rotatedOne  byte
+		rotatedZero byte
 	)
 
-	for _, value := range batch {
+	for index, value := range batch {
 		counts[value]++
-		if counts[value] >= 12 || !state.tests.accept(uint64(value), 5, 17) {
+		if counts[value] >= batchFrequency || !state.tests.accept(uint64(value), byteRun, byteMatches) {
 			return errors.New("hardware repetition or proportion failure")
 		}
 
 		ones += bits.OnesCount8(value)
 		seenOne |= value
 		seenZero |= ^value
+
+		// Also check a stuck lane that advances one bit per byte.
+		rotated := bits.RotateLeft8(value, -index)
+		rotatedOne |= rotated
+		rotatedZero |= ^rotated
 	}
 
-	// Approximately seven standard deviations for fair independent bits,
-	// both per batch and over the longer 4096-bit proportion window.
 	state.windowOnes += ones
 
-	if ones < 176 || ones > 336 || seenOne&seenZero != 255 {
+	if ones < 256-batchDeviation || ones > 256+batchDeviation || seenOne&seenZero&rotatedOne&rotatedZero != 255 {
 		return errors.New("hardware bit bias")
 	}
 
@@ -190,12 +214,24 @@ func (state *history) check(batch *Batch) error {
 	// Catch a stuck bit in a particular instruction/register lane over
 	// each full 512-byte test window, even if other lanes vary normally.
 	if state.tests.size == 0 {
-		if state.windowOnes < 1824 || state.windowOnes > 2272 {
+		if state.windowOnes < 2048-windowDeviation || state.windowOnes > 2048+windowDeviation {
 			return errors.New("sustained hardware bit bias")
 		}
 
 		if state.oneBits&state.zeroBits != ^uint64(0) {
 			return errors.New("stuck hardware bit lane")
+		}
+
+		state.longOnes += state.windowOnes
+		state.windows++
+
+		if state.windows == 4 {
+			if state.longOnes < 8192-longDeviation || state.longOnes > 8192+longDeviation {
+				return errors.New("long-term hardware bit bias")
+			}
+
+			state.longOnes = 0
+			state.windows = 0
 		}
 
 		state.oneBits = 0
@@ -204,22 +240,43 @@ func (state *history) check(batch *Batch) error {
 	}
 
 	for offset := 0; offset < len(batch); offset += 16 {
-		if !state.remember(batch[offset : offset+16]) {
+		if !state.recent.remember(batch[offset:offset+16], replayBlocks) {
 			return errors.New("replayed hardware sequence")
+		}
+	}
+
+	// Content-selected starts survive changes in alignment. On uniform
+	// data this second window covers ~85 KiB on average; detection beyond
+	// the aligned window is opportunistic, not guaranteed.
+	for offset, value := range batch[:len(batch)-15] {
+		if value&63 == 0 && !state.landmarks.remember(batch[offset:offset+16], replayBlocks) {
+			return errors.New("replayed hardware landmark")
 		}
 	}
 
 	return nil
 }
 
-func (state *history) remember(data []byte) bool {
-	fingerprint := sha256.Sum256(data)
-	if slices.Contains(state.recent[:min(state.next, len(state.recent))], fingerprint) {
+func (window *replayWindow) remember(data []byte, capacity int) bool {
+	digest := sha256.Sum256(data)
+	key := fingerprint(digest[:16])
+
+	if _, exists := window.seen[key]; exists {
 		return false
 	}
 
-	state.recent[state.next%len(state.recent)] = fingerprint
-	state.next++
+	if window.ring == nil {
+		window.ring = make([]fingerprint, capacity)
+		window.seen = make(map[fingerprint]struct{}, capacity)
+	}
+
+	if len(window.seen) == len(window.ring) {
+		delete(window.seen, window.ring[window.next])
+	}
+
+	window.seen[key] = struct{}{}
+	window.ring[window.next] = key
+	window.next = (window.next + 1) % len(window.ring)
 
 	return true
 }

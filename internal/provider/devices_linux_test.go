@@ -2,10 +2,15 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -108,4 +113,158 @@ func TestSensorUpdates(t *testing.T) {
 	if err == nil || result.Samples != 1 {
 		t.Fatal("malformed sensor data accepted")
 	}
+}
+
+func TestSensorOverlap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "power1_input")
+
+	write := func(value string) {
+		err := os.WriteFile(path, []byte(value), 0600)
+		if err != nil {
+			t.Error(err)
+		}
+	}
+
+	write("10")
+
+	synctest.Test(t, func(t *testing.T) {
+		probe := sensor{path: path, interval: time.Millisecond}
+
+		other := func(_ context.Context, result *Result) error {
+			time.Sleep(2 * time.Millisecond)
+			write("11")
+			time.Sleep(4 * time.Millisecond)
+			result.sample(1)
+
+			return nil
+		}
+
+		sources := []Source{
+			{Name: path + "-other", Kind: Observation, observe: other},
+			{Name: path, Kind: Observation, observe: probe.observe, nextPoll: probe.nextPoll},
+		}
+
+		start := time.Now()
+
+		results := Collect(t.Context(), sources)
+		defer Clear(results)
+
+		result := results[1]
+		if result.Err != nil || result.Samples != 1 || binary.LittleEndian.Uint64(result.Data[8:]) != 11 {
+			t.Fatalf("no change during concurrent work: %v", result.Err)
+		}
+
+		if time.Since(start) != 6*time.Millisecond || probe.last.Sub(start) != 3*time.Millisecond || probe.interval != time.Millisecond {
+			t.Fatal("unexpected polling schedule")
+		}
+
+		start = time.Now()
+		result = Collect(t.Context(), sources[1:])[0]
+
+		if !errors.Is(result.Err, ErrInactive) || result.Data != nil || !time.Now().Equal(start) {
+			t.Fatal("waited for an idle sensor or reused a change")
+		}
+	})
+}
+
+func TestSensorDiscovery(t *testing.T) {
+	root := t.TempDir()
+	parent := t.TempDir()
+
+	for index := range 3 {
+		path := filepath.Join(root, "hwmon", fmt.Sprint(index))
+
+		err := os.MkdirAll(path, 0700)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if index < 2 {
+			err = os.Symlink(parent, filepath.Join(path, "device"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		files := []string{"update_interval", "fan1_input"}
+
+		if index == 0 {
+			for channel := range maxSensors {
+				files = append(files, fmt.Sprintf("temp%d_input", channel))
+			}
+		}
+
+		for _, name := range files {
+			err = os.WriteFile(filepath.Join(path, name), []byte("50"), 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	sources := discoverSensors([]Source{{Name: "existing"}}, root)[1:]
+	if len(sources) != maxSensors || len(sources) <= maxWorkers {
+		t.Fatalf("discovered %d sensors", len(sources))
+	}
+
+	if sources[0].Group != sources[1].Group || sources[0].Group != sources[2].Group || sources[0].Group == sources[4].Group {
+		t.Fatal("incorrect physical grouping or family starvation")
+	}
+
+	var result Result
+
+	err := sources[0].observe(t.Context(), &result)
+	if !errors.Is(err, ErrInactive) || !strings.Contains(result.Method, "50ms") {
+		t.Fatal("missing update interval")
+	}
+}
+
+func BenchmarkRawTelemetry(b *testing.B) {
+	ctx := b.Context()
+
+	sources := appendSensors(appendTiming(nil))
+	sensors := 0
+
+	for index := range sources {
+		if sources[index].nextPoll != nil {
+			sensors++
+		}
+	}
+
+	if sensors == 0 {
+		b.Skip("no sensors discovered")
+	}
+
+	b.ReportAllocs()
+
+	var (
+		changes  int
+		inactive int
+		failed   int
+	)
+
+	for b.Loop() {
+		results := Collect(ctx, sources)
+
+		for index := range results {
+			result := &results[index]
+			if result.Source.nextPoll == nil {
+				continue
+			}
+
+			if result.Err == nil {
+				changes += result.Samples
+			} else if errors.Is(result.Err, ErrInactive) {
+				inactive++
+			} else {
+				failed++
+			}
+		}
+
+		Clear(results)
+	}
+
+	b.ReportMetric(float64(changes)/b.Elapsed().Seconds(), "changes/s")
+	b.ReportMetric(100*float64(inactive)/float64(b.N*sensors), "inactive-%")
+	b.ReportMetric(100*float64(failed)/float64(b.N*sensors), "failed-%")
 }
