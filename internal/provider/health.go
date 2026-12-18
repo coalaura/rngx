@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math/bits"
 	"slices"
 	"sync"
@@ -37,15 +38,25 @@ type history struct {
 	windowOnes        int
 	longOnes, windows int
 	recent            replayWindow
+	observations      replayWindow
 	landmarks         replayWindow
 }
 
 type fingerprint [16]byte
 
 type replayWindow struct {
-	ring []fingerprint
-	seen map[fingerprint]struct{}
-	next int
+	ring   []fingerprint
+	seen   map[fingerprint]struct{}
+	next   int
+	filter *replayFilter
+}
+
+// Negative lookup accelerator for hardware only. Each ring slot owns
+// one count, so even all 1024 blocks colliding cannot overflow a bucket.
+type replayFilter struct {
+	seed   maphash.Seed
+	tags   [replayBlocks]uint16
+	counts [1 << 14]uint16
 }
 
 type healthTests struct {
@@ -77,7 +88,7 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 			return ErrInactive
 		}
 
-		if !state.recent.remember(result.Data, 256) {
+		if !state.observations.remember(result.Data, 256) {
 			return state.fail(errors.New("replayed observations"))
 		}
 
@@ -97,6 +108,19 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 	result.Method = "hardware bytes"
 	result.Data = make([]byte, count*len(Batch{}))
 
+	// Keep the entire old window searchable until the last batch, even
+	// when inserting the first block would evict the only match. Retain
+	// completed batches on transient read failures as well.
+	defer func() {
+		if state.failure != nil {
+			return
+		}
+
+		for offset := 0; offset < result.Samples; offset += 16 {
+			state.recent.rememberBlock(result.Data[offset : offset+16])
+		}
+	}()
+
 	for offset := 0; offset < len(result.Data); offset += len(Batch{}) {
 		err := ctx.Err()
 		if err != nil {
@@ -115,6 +139,11 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 		err = state.check(batch)
 		if err != nil {
 			return state.fail(err)
+		}
+
+		// Probe all 16 alignments, including starts straddling batches.
+		if state.recent.matches(result.Data[max(0, offset-15):result.Samples]) {
+			return state.fail(errors.New("replayed hardware sequence"))
 		}
 	}
 
@@ -239,12 +268,6 @@ func (state *history) check(batch *Batch) error {
 		state.windowOnes = 0
 	}
 
-	for offset := 0; offset < len(batch); offset += 16 {
-		if !state.recent.remember(batch[offset:offset+16], replayBlocks) {
-			return errors.New("replayed hardware sequence")
-		}
-	}
-
 	// Content-selected starts survive changes in alignment. On uniform
 	// data this second window covers ~85 KiB on average; detection beyond
 	// the aligned window is opportunistic, not guaranteed.
@@ -257,9 +280,62 @@ func (state *history) check(batch *Batch) error {
 	return nil
 }
 
-func (window *replayWindow) remember(data []byte, capacity int) bool {
+func (filter *replayFilter) tag(data []byte) uint16 {
+	return uint16(maphash.Bytes(filter.seed, data)) % uint16(len(filter.counts))
+}
+
+func (window *replayWindow) rememberBlock(data []byte) {
+	if window.filter == nil {
+		window.filter = &replayFilter{seed: maphash.MakeSeed()}
+	}
+
+	index := window.next
+	full := len(window.seen) == replayBlocks
+
+	if !window.remember(data, replayBlocks) {
+		return
+	}
+
+	filter := window.filter
+
+	if full {
+		filter.counts[filter.tags[index]]--
+	}
+
+	tag := filter.tag(data)
+
+	filter.tags[index] = tag
+	filter.counts[tag]++
+}
+
+func (window *replayWindow) matches(data []byte) bool {
+	filter := window.filter
+	if filter == nil {
+		return false
+	}
+
+	for offset := 0; offset+16 <= len(data); offset++ {
+		block := data[offset : offset+16]
+		if filter.counts[filter.tag(block)] == 0 {
+			continue
+		}
+
+		if _, exists := window.seen[blockKey(block)]; exists {
+			return true
+		}
+	}
+
+	return false
+}
+
+func blockKey(data []byte) fingerprint {
 	digest := sha256.Sum256(data)
-	key := fingerprint(digest[:16])
+
+	return fingerprint(digest[:16])
+}
+
+func (window *replayWindow) remember(data []byte, capacity int) bool {
+	key := blockKey(data)
 
 	if _, exists := window.seen[key]; exists {
 		return false

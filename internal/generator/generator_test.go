@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/coalaura/rngx/internal/provider"
+	"github.com/coalaura/rnginx/internal/provider"
 )
 
 type shortWriter struct{}
@@ -134,7 +134,7 @@ func TestPhysicalExhaustionAndRestart(t *testing.T) {
 	)
 
 	source := mockHardware(&reads, 10)
-	stream := Generator{Sources: []provider.Source{source}}
+	stream := Generator{Sources: []provider.Source{source}, registry: new(provider.Registry)}
 
 	err := stream.Physical(t.Context(), &output, 65)
 	if !errors.Is(err, ErrNoPhysical) || output.Len() != 64 || reads != 10 {
@@ -158,7 +158,8 @@ func TestDependencyGroups(t *testing.T) {
 
 	sources := []provider.Source{mockHardware(&reads[0], 10), mockHardware(&reads[1], 10), mockHardware(&reads[2], 10)}
 	sources[2].Group = "other"
-	stream := Generator{Sources: sources}
+
+	stream := Generator{Sources: sources, registry: new(provider.Registry)}
 
 	err := stream.Physical(t.Context(), io.Discard, 33)
 	if err != nil || reads != [3]int{10, 8, 10} {
@@ -166,10 +167,49 @@ func TestDependencyGroups(t *testing.T) {
 	}
 }
 
+func TestPhysicalShiftedReplay(t *testing.T) {
+	for shift := 1; shift < 16; shift++ {
+		pattern := make([]byte, 512+shift)
+
+		for offset := 0; offset < len(pattern); offset += 64 {
+			digest := sha512.Sum512([]byte{byte(offset / 64)})
+			copy(pattern[offset:], digest[:])
+		}
+
+		// Exclude every content-selected landmark.
+		for index, value := range pattern {
+			if value&63 == 0 {
+				pattern[index]++
+			}
+		}
+
+		position := 0
+
+		read := func(_ context.Context, batch *provider.Batch) error {
+			for index := range batch {
+				batch[index] = pattern[position%len(pattern)]
+				position++
+			}
+
+			return nil
+		}
+
+		var output bytes.Buffer
+
+		source := provider.Source{Name: fmt.Sprintf("shift-%d", sourceID.Add(1)), Kind: provider.Physical, Read: read}
+		stream := Generator{Sources: []provider.Source{source}, registry: new(provider.Registry)}
+
+		err := stream.Physical(t.Context(), &output, 96)
+		if !errors.Is(err, ErrNoPhysical) || output.Len() != 32 {
+			t.Fatalf("shift %d: emitted %d bytes: %v", shift, output.Len(), err)
+		}
+	}
+}
+
 func TestCanceledAndShortWrites(t *testing.T) {
 	var reads int
 
-	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 20)}}
+	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 20)}, registry: new(provider.Registry)}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
@@ -193,7 +233,7 @@ func TestCanceledAndShortWrites(t *testing.T) {
 func TestLocalReseed(t *testing.T) {
 	var reads int
 
-	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 10)}}
+	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 10)}, registry: new(provider.Registry)}
 
 	err := stream.expand(t.Context(), io.Discard, reseedInterval+1, bytes.NewReader(make([]byte, seedSize*2)))
 	if err != nil || reads != 10 {
@@ -204,7 +244,7 @@ func TestLocalReseed(t *testing.T) {
 func BenchmarkPhysicalFixture(b *testing.B) {
 	var reads int
 
-	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 1<<30)}}
+	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 1<<30)}, registry: new(provider.Registry)}
 
 	b.ReportAllocs()
 	b.SetBytes(32)
@@ -252,7 +292,7 @@ func mockHardware(reads *int, limit int) provider.Source {
 func TestPhysicalRequiresFreshHardware(t *testing.T) {
 	var output bytes.Buffer
 
-	stream := Generator{Sources: []provider.Source{{Name: "drbg", Kind: provider.Generated, Read: fixedBatch}}}
+	stream := Generator{Sources: []provider.Source{{Name: "drbg", Kind: provider.Generated, Read: fixedBatch}}, registry: new(provider.Registry)}
 
 	err := stream.Physical(t.Context(), &output, 1)
 	if !errors.Is(err, ErrNoPhysical) || output.Len() != 0 {

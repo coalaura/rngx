@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -77,7 +78,13 @@ func TestProxyDrivers(t *testing.T) {
 func TestSensorUpdates(t *testing.T) {
 	probe := sensor{path: t.TempDir() + "/fan1_input", interval: time.Second}
 
-	var result Result
+	var readings []int64
+
+	result := Result{Source: Source{nextPoll: probe.nextPoll}}
+
+	result.trace = func(value int64, _ []byte) {
+		readings = append(readings, value)
+	}
 
 	write := func(value string) {
 		err := os.WriteFile(probe.path, []byte(value), 0600)
@@ -91,6 +98,11 @@ func TestSensorUpdates(t *testing.T) {
 	err := probe.observe(t.Context(), &result)
 	if !errors.Is(err, ErrInactive) {
 		t.Fatal(err)
+	}
+
+	err = probe.read(&result)
+	if !errors.Is(err, ErrInactive) {
+		t.Fatal("unchanged reading accepted")
 	}
 
 	write("1020")
@@ -112,6 +124,10 @@ func TestSensorUpdates(t *testing.T) {
 	err = probe.read(&result)
 	if err == nil || result.Samples != 1 {
 		t.Fatal("malformed sensor data accepted")
+	}
+
+	if !slices.Equal(readings, []int64{1000, 1000, 1020}) {
+		t.Fatalf("unexpected raw readings: %v", readings)
 	}
 }
 
@@ -146,7 +162,9 @@ func TestSensorOverlap(t *testing.T) {
 
 		start := time.Now()
 
-		results := Collect(t.Context(), sources)
+		var registry Registry
+
+		results := registry.Collect(t.Context(), sources)
 		defer Clear(results)
 
 		result := results[1]
@@ -159,7 +177,7 @@ func TestSensorOverlap(t *testing.T) {
 		}
 
 		start = time.Now()
-		result = Collect(t.Context(), sources[1:])[0]
+		result = registry.Collect(t.Context(), sources[1:])[0]
 
 		if !errors.Is(result.Err, ErrInactive) || result.Data != nil || !time.Now().Equal(start) {
 			t.Fatal("waited for an idle sensor or reused a change")
@@ -186,7 +204,7 @@ func TestSensorDiscovery(t *testing.T) {
 			}
 		}
 
-		files := []string{"update_interval", "fan1_input"}
+		files := []string{"update_interval", "fan1_input", "temp_input"}
 
 		if index == 0 {
 			for channel := range maxSensors {
@@ -207,8 +225,12 @@ func TestSensorDiscovery(t *testing.T) {
 		t.Fatalf("discovered %d sensors", len(sources))
 	}
 
-	if sources[0].Group != sources[1].Group || sources[0].Group != sources[2].Group || sources[0].Group == sources[4].Group {
+	if sources[0].Group != sources[1].Group || sources[0].Group != sources[4].Group || sources[0].Group == sources[2].Group || sources[2].Group != sources[3].Group {
 		t.Fatal("incorrect physical grouping or family starvation")
+	}
+
+	if !strings.HasSuffix(sources[2].Name, "2/fan1_input") || !strings.HasSuffix(sources[3].Name, "2/temp_input") {
+		t.Fatal("late device crowded out by earlier channels")
 	}
 
 	var result Result
@@ -238,13 +260,14 @@ func BenchmarkRawTelemetry(b *testing.B) {
 	b.ReportAllocs()
 
 	var (
+		registry Registry
 		changes  int
 		inactive int
 		failed   int
 	)
 
 	for b.Loop() {
-		results := Collect(ctx, sources)
+		results := registry.Collect(ctx, sources)
 
 		for index := range results {
 			result := &results[index]

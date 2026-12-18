@@ -11,7 +11,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/coalaura/rngx/internal/provider"
+	"github.com/coalaura/rnginx/internal/provider"
 )
 
 const (
@@ -21,8 +21,9 @@ const (
 )
 
 type Generator struct {
-	Sources []provider.Source
-	Report  func(provider.Status)
+	Sources  []provider.Source
+	Report   func(provider.Status)
+	registry *provider.Registry
 }
 
 var (
@@ -55,7 +56,7 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 	var block [32]byte
 
 	for count > 0 {
-		results := provider.Collect(ctx, sources)
+		results := generator.registry.Collect(ctx, sources)
 
 		sources = sources[:0]
 
@@ -119,7 +120,7 @@ func (generator Generator) seed(ctx context.Context, state *drbg, random io.Read
 		domain = "instantiate"
 	}
 
-	results := provider.Collect(ctx, generator.Sources)
+	results := generator.registry.Collect(ctx, generator.Sources)
 	condition(material[seedSize:], domain, results)
 
 	if generator.Report != nil {

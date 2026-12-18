@@ -49,6 +49,8 @@ type Status struct {
 type Result struct {
 	Status
 	Data []byte
+	// Optional synchronous diagnostic tap. The record is borrowed.
+	trace func(int64, []byte)
 }
 
 type response struct {
@@ -58,28 +60,42 @@ type response struct {
 }
 
 type poll struct {
+	device   string
 	next     time.Time
 	attempts int
 }
 
+// Registry owns the non-evicting health histories for a set of sources.
+// A nil receiver selects the process registry shared by production callers.
+type Registry struct {
+	mu      sync.Mutex
+	states  map[string]*history
+	reading map[string]bool
+}
+
 var (
-	ErrUnavailable = errors.New("unavailable")
-	ErrInactive    = errors.New("insufficient activity")
-	ErrQuarantined = errors.New("quarantined")
-	registryMu     sync.Mutex
-	registry       = make(map[string]*history)
-	workers        = make(chan struct{}, maxWorkers)
-	discoverOnce   sync.Once
-	discovered     []Source
-	discoveryDone  = make(chan struct{})
+	ErrUnavailable  = errors.New("unavailable")
+	ErrInactive     = errors.New("insufficient activity")
+	ErrQuarantined  = errors.New("quarantined")
+	processRegistry Registry
+	workers         = make(chan struct{}, maxWorkers)
+	discoverOnce    sync.Once
+	discovered      []Source
+	discoveryDone   = make(chan struct{})
 )
 
 func (result *Result) sample(values ...int64) {
+	start := len(result.Data)
+
 	for _, value := range values {
 		result.Data = binary.LittleEndian.AppendUint64(result.Data, uint64(value))
 	}
 
 	result.Samples++
+
+	if result.trace != nil && result.Source.nextPoll == nil {
+		result.trace(values[0], result.Data[start+8:])
+	}
 }
 
 func Discover() []Source {
@@ -119,9 +135,17 @@ func Clear(results []Result) {
 	}
 }
 
+func Collect(ctx context.Context, sources []Source) []Result {
+	return processRegistry.Collect(ctx, sources)
+}
+
 // A syscall may ignore cancellation. Keep its slot and identity reserved until
 // it actually returns, and transfer ownership only to a live receiver.
-func Collect(ctx context.Context, sources []Source) []Result {
+func (registry *Registry) Collect(ctx context.Context, sources []Source) []Result {
+	if registry == nil {
+		registry = &processRegistry
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, collectionTimeout)
 	defer cancel()
 
@@ -130,11 +154,13 @@ func Collect(ctx context.Context, sources []Source) []Result {
 	replies := make(chan response)
 
 	var (
-		queue   []poll
-		pending int
-		polling int
-		regular int
-		timer   *time.Timer
+		queue    []poll
+		active   map[string]bool
+		rotation int
+		pending  int
+		polling  int
+		regular  int
+		timer    *time.Timer
 	)
 
 	for index, source := range sources {
@@ -148,21 +174,28 @@ func Collect(ctx context.Context, sources []Source) []Result {
 
 		if queue == nil {
 			queue = make([]poll, len(sources))
+			active = make(map[string]bool, sensorWorkers)
+		}
+
+		queue[index].device = source.Group
+
+		if source.Group == "" {
+			queue[index].device = source.Name
 		}
 
 		queue[index].next = start
 	}
 
-	launch := func(index int) bool {
+	launch := func(index int, device string) bool {
 		if pending == maxWorkers || len(workers) == cap(workers) {
 			return false
 		}
 
 		pending++
 		results[index].Err = nil
-		state := acquire(sources[index].Name)
+		state := registry.acquire(sources[index].Name, device)
 
-		go collectOne(ctx, state, index, sources[index], replies)
+		go registry.collectOne(ctx, state, index, sources[index], device, replies)
 
 		return true
 	}
@@ -174,27 +207,23 @@ func Collect(ctx context.Context, sources []Source) []Result {
 	for ctx.Err() == nil {
 		var wake time.Time
 
-		for index := range queue {
-			if polling == sensorWorkers {
+		for polling < sensorWorkers && len(queue) > 0 {
+			index, next := readyPoll(queue, rotation, active, time.Now())
+			if index < 0 {
+				if regular > 0 {
+					wake = next
+				}
+
 				break
 			}
 
 			job := &queue[index]
-			if job.next.IsZero() || job.attempts >= maxPolls {
-				continue
-			}
-
-			if time.Until(job.next) > 0 {
-				if regular > 0 && (wake.IsZero() || job.next.Before(wake)) {
-					wake = job.next
-				}
-
-				continue
-			}
-
-			if !launch(index) {
+			if !launch(index, job.device) {
 				break
 			}
+
+			active[job.device] = true
+			rotation = index + 1
 
 			job.next = time.Time{}
 			job.attempts++
@@ -203,7 +232,7 @@ func Collect(ctx context.Context, sources []Source) []Result {
 		}
 
 		for cursor < len(sources) {
-			if sources[cursor].nextPoll == nil && !launch(cursor) {
+			if sources[cursor].nextPoll == nil && !launch(cursor, "") {
 				break
 			}
 
@@ -235,6 +264,7 @@ func Collect(ctx context.Context, sources []Source) []Result {
 				regular--
 			} else {
 				polling--
+				delete(active, queue[index].device)
 				queue[index].next = reply.next
 				reply.result.Duration += results[index].Duration
 			}
@@ -266,8 +296,43 @@ func Collect(ctx context.Context, sources []Source) []Result {
 	return results
 }
 
-func collectOne(ctx context.Context, state *history, index int, source Source, replies chan<- response) {
+// Prefer untried channels, then rotate among equally ready retries.
+func readyPoll(queue []poll, rotation int, active map[string]bool, now time.Time) (int, time.Time) {
+	best := -1
+
+	var wake time.Time
+
+	for offset := range queue {
+		index := (rotation + offset) % len(queue)
+
+		job := &queue[index]
+		if job.next.IsZero() || job.attempts >= maxPolls || active[job.device] {
+			continue
+		}
+
+		if job.next.After(now) {
+			if wake.IsZero() || job.next.Before(wake) {
+				wake = job.next
+			}
+
+			continue
+		}
+
+		if job.attempts == 0 {
+			return index, time.Time{}
+		}
+
+		if best < 0 || job.attempts < queue[best].attempts {
+			best = index
+		}
+	}
+
+	return best, wake
+}
+
+func (registry *Registry) collectOne(ctx context.Context, state *history, index int, source Source, device string, replies chan<- response) {
 	started := time.Now()
+
 	reply := response{index: index, result: Result{Source: source}}
 	result := &reply.result
 
@@ -281,6 +346,12 @@ func collectOne(ctx context.Context, state *history, index int, source Source, r
 		}
 
 		state.mu.Unlock()
+
+		if device != "" {
+			registry.mu.Lock()
+			delete(registry.reading, device)
+			registry.mu.Unlock()
+		}
 
 		<-workers
 	}
@@ -299,19 +370,28 @@ func collectOne(ctx context.Context, state *history, index int, source Source, r
 	}
 }
 
-func acquire(name string) *history {
-	registryMu.Lock()
-	defer registryMu.Unlock()
+func (registry *Registry) acquire(name, device string) *history {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
 
-	state := registry[name]
+	// Hold the physical device across overlapping calls and cancellation.
+	if device != "" && (registry.reading[device] || len(registry.reading) >= sensorWorkers) {
+		return nil
+	}
+
+	if registry.states == nil {
+		registry.states = make(map[string]*history)
+	}
+
+	state := registry.states[name]
 	if state == nil {
 		// Never evict a quarantine to make room for a new identity.
-		if len(registry) >= 256 {
+		if len(registry.states) >= 256 {
 			return nil
 		}
 
 		state = new(history)
-		registry[name] = state
+		registry.states[name] = state
 	}
 
 	if !state.mu.TryLock() {
@@ -320,6 +400,14 @@ func acquire(name string) *history {
 
 	select {
 	case workers <- struct{}{}:
+		if device != "" {
+			if registry.reading == nil {
+				registry.reading = make(map[string]bool, sensorWorkers)
+			}
+
+			registry.reading[device] = true
+		}
+
 		return state
 	default:
 		state.mu.Unlock()

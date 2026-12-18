@@ -23,6 +23,13 @@ type sensor struct {
 	digest   [32]byte
 }
 
+type candidate struct {
+	path     string
+	group    string
+	interval time.Duration
+	rank     int
+}
+
 var sensorFamilies = []string{"energy", "power", "in", "curr", "fan", "temp", "voltage", "current", "charge", "capacity"}
 
 func (probe *sensor) observe(ctx context.Context, result *Result) error {
@@ -62,6 +69,11 @@ func (probe *sensor) read(result *Result) error {
 	var encoded [8]byte
 
 	binary.LittleEndian.PutUint64(encoded[:], uint64(value))
+	// Assessment includes baseline and unchanged readings as well.
+	if result.trace != nil {
+		result.trace(value, nil)
+	}
+
 	digest := sha256.Sum256(encoded[:])
 	clear(encoded[:])
 
@@ -142,10 +154,41 @@ func sensorGroup(path string) string {
 	return "telemetry:" + device
 }
 
+// Keep only the best maxSensors candidates per family. Rank by channel
+// number within the physical device, counting aliases together. A late
+// device's first channel can displace an early device's last channel.
+func addCandidate(family []candidate, path, name, group string, interval time.Duration) []candidate {
+	rank := 0
+
+	for index := range family {
+		if family[index].group == group {
+			rank++
+		}
+	}
+
+	index := len(family)
+
+	for index > 0 && family[index-1].rank > rank {
+		index--
+	}
+
+	if index == maxSensors {
+		return family
+	}
+
+	if len(family) == maxSensors {
+		family = family[:maxSensors-1]
+	}
+
+	item := candidate{path: filepath.Join(path, name), group: group, interval: interval, rank: rank}
+
+	return slices.Insert(family, index, item)
+}
+
 func discoverSensors(sources []Source, root string) []Source {
 	// Round-robin across families so many temperature probes cannot
 	// crowd out energy counters, fans or battery measurements.
-	families := make(map[string][]sensor, len(sensorFamilies))
+	families := make(map[string][]candidate, len(sensorFamilies))
 	classes := []string{"powercap", "power_supply", "hwmon", "thermal"}
 
 	for _, class := range classes {
@@ -159,12 +202,11 @@ func discoverSensors(sources []Source, root string) []Source {
 
 			for _, name := range directory(path) {
 				family := sensorFamily(name)
-				if !slices.Contains(sensorFamilies, family) || len(families[family]) >= maxSensors {
+				if !slices.Contains(sensorFamilies, family) {
 					continue
 				}
 
-				probe := sensor{path: filepath.Join(path, name), group: group, interval: delay}
-				families[family] = append(families[family], probe)
+				families[family] = addCandidate(families[family], path, name, group, delay)
 			}
 		}
 	}
@@ -174,7 +216,8 @@ func discoverSensors(sources []Source, root string) []Source {
 	for index := range maxSensors {
 		for _, family := range sensorFamilies {
 			if index < len(families[family]) && len(sources) < limit {
-				probe := &families[family][index]
+				item := &families[family][index]
+				probe := &sensor{path: item.path, group: item.group, interval: item.interval}
 				sources = append(sources, Source{Name: probe.path, Group: probe.group, Kind: Observation, observe: probe.observe, nextPoll: probe.nextPoll})
 			}
 		}

@@ -14,8 +14,8 @@ import (
 	"github.com/coalaura/plain/minimal"
 	"github.com/urfave/cli/v3"
 
-	"github.com/coalaura/rngx/internal/generator"
-	"github.com/coalaura/rngx/internal/provider"
+	"github.com/coalaura/rnginx/internal/generator"
+	"github.com/coalaura/rnginx/internal/provider"
 )
 
 type unbufferedWriter struct {
@@ -41,7 +41,7 @@ func main() {
 
 func command(output io.Writer) *cli.Command {
 	return &cli.Command{
-		Name:            "rngx",
+		Name:            "rnginx",
 		Usage:           "Write random bytes to stdout",
 		Description:     "Secure mode combines OS randomness and SHA3-256 conditioned local samples using HMAC_DRBG-SHA-256. Physical mode depends entirely on the hardware and its drivers. Health checks cannot establish unpredictability.",
 		Writer:          os.Stderr,

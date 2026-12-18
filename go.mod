@@ -1,4 +1,4 @@
-module github.com/coalaura/rngx
+module github.com/coalaura/rnginx
 
 go 1.27.5
 

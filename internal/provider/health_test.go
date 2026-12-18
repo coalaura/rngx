@@ -9,10 +9,9 @@ import (
 	"math"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
-
-var fixtureID atomic.Uint64
 
 func TestHealthBudget(t *testing.T) {
 	// Union bound, including the 384 extra bytes at startup. Count every
@@ -80,7 +79,7 @@ func TestRunAcrossBatches(t *testing.T) {
 }
 
 func TestLongReplay(t *testing.T) {
-	periods := []int{8192, 8191, replayBlocks * 16}
+	periods := []int{503, 513, 641, 1003, 4097, 8192, 8191, replayBlocks*16 - 1, replayBlocks * 16}
 
 	for _, period := range periods {
 		pattern := make([]byte, period)
@@ -101,11 +100,21 @@ func TestLongReplay(t *testing.T) {
 			return nil
 		}
 
-		sources := []Source{{Name: fmt.Sprintf("long-%d", fixtureID.Add(1)), Kind: Physical, Read: read}}
+		var registry Registry
 
-		for position <= period+1024 {
-			result := Collect(t.Context(), sources)[0]
+		sources := []Source{{Name: "long", Kind: Physical, Read: read}}
+
+		// A mixed collection can end with fewer than 16 repeated bytes.
+		// The next, entirely repeated collection must never pass.
+		for position < period+256 {
+			start := position
+
+			result := registry.Collect(t.Context(), sources)[0]
 			if result.Err == nil {
+				if start >= period {
+					t.Fatalf("fully replayed collection at %d, period %d", start, period)
+				}
+
 				continue
 			}
 
@@ -116,8 +125,85 @@ func TestLongReplay(t *testing.T) {
 			break
 		}
 
-		if position > period+1024 {
+		if position > period+255 {
 			t.Fatalf("missed period %d", period)
+		}
+	}
+}
+
+func TestReplayAlignments(t *testing.T) {
+	var state history
+
+	for index := range 3*replayBlocks + 7 {
+		block := sha512.Sum512(binary.LittleEndian.AppendUint64(nil, uint64(index)))
+		state.recent.rememberBlock(block[:16])
+	}
+
+	oldest := sha512.Sum512(binary.LittleEndian.AppendUint64(nil, 2*replayBlocks+7))
+
+	for shift := range 16 {
+		var data [128]byte
+
+		first := sha512.Sum512([]byte{1})
+		second := sha512.Sum512([]byte{2})
+
+		copy(data[:], first[:])
+		copy(data[64:], second[:])
+		copy(data[64+shift:], oldest[:16])
+
+		if !state.recent.matches(data[:]) {
+			t.Fatalf("missed oldest match at shift %d", shift)
+		}
+	}
+
+	// The only match straddles the two incoming batches.
+	state.ready = true
+
+	position := 0
+	data := make([]byte, 128)
+
+	for offset := 0; offset < len(data); offset += 64 {
+		batch := sha512.Sum512([]byte{byte(offset)})
+		copy(data[offset:], batch[:])
+	}
+
+	copy(data[57:], oldest[:16])
+
+	read := func(_ context.Context, batch *Batch) error {
+		position += copy(batch[:], data[position:])
+
+		return nil
+	}
+
+	result := Result{Source: Source{Kind: Physical, Read: read}}
+
+	err := state.collect(t.Context(), &result)
+	if !errors.Is(err, ErrQuarantined) || position != 128 {
+		t.Fatalf("lost match across batch boundary: %v after %d bytes", err, position)
+	}
+}
+
+func BenchmarkReplay(b *testing.B) {
+	var window replayWindow
+
+	for index := range replayBlocks {
+		block := sha512.Sum512(binary.LittleEndian.AppendUint64(nil, uint64(index)))
+		window.rememberBlock(block[:16])
+	}
+
+	var data [128]byte
+
+	for offset := 0; offset < len(data); offset += 64 {
+		batch := sha512.Sum512([]byte{byte(offset)})
+		copy(data[offset:], batch[:])
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(128)
+
+	for b.Loop() {
+		if window.matches(data[:]) {
+			b.Fatal("unexpected replay")
 		}
 	}
 }
@@ -181,11 +267,12 @@ func TestHardwareFaults(t *testing.T) {
 				return nil
 			}
 
-			name := fmt.Sprintf("fault-%d", fixtureID.Add(1))
-			sources := []Source{{Name: name, Kind: Physical, Read: read}}
+			var registry Registry
+
+			sources := []Source{{Name: fault, Kind: Physical, Read: read}}
 
 			for range 2 {
-				result := Collect(t.Context(), sources)[0]
+				result := registry.Collect(t.Context(), sources)[0]
 				if !errors.Is(result.Err, ErrQuarantined) || result.Data != nil {
 					t.Fatalf("fault passed: %v", result.Err)
 				}
@@ -208,9 +295,11 @@ func TestUnavailableRecovers(t *testing.T) {
 		return nil
 	}
 
-	sources := []Source{{Name: fmt.Sprintf("recover-%d", fixtureID.Add(1)), Kind: Physical, Read: read}}
+	var registry Registry
 
-	result := Collect(t.Context(), sources)[0]
+	sources := []Source{{Name: "recover", Kind: Physical, Read: read}}
+
+	result := registry.Collect(t.Context(), sources)[0]
 	if !errors.Is(result.Err, ErrUnavailable) || result.Data != nil {
 		t.Fatal(result.Err)
 	}
@@ -218,7 +307,7 @@ func TestUnavailableRecovers(t *testing.T) {
 	sizes := []int{512, 128}
 
 	for _, size := range sizes {
-		result = Collect(t.Context(), sources)[0]
+		result = registry.Collect(t.Context(), sources)[0]
 		if result.Err != nil || len(result.Data) != size {
 			t.Fatalf("recovery: %d bytes, %v", len(result.Data), result.Err)
 		}
@@ -239,19 +328,103 @@ func TestStalledRead(t *testing.T) {
 		return ErrUnavailable
 	}
 
-	sources := []Source{{Name: fmt.Sprintf("stalled-%d", fixtureID.Add(1)), Kind: Physical, Read: read}}
+	var registry Registry
 
-	result := Collect(ctx, sources)[0]
+	sources := []Source{{Name: "stalled", Kind: Physical, Read: read}}
+
+	result := registry.Collect(ctx, sources)[0]
 	if !errors.Is(result.Err, context.Canceled) {
 		t.Fatal(result.Err)
 	}
 
 	for range 50 {
-		result = Collect(t.Context(), sources)[0]
+		result = registry.Collect(t.Context(), sources)[0]
 		if !errors.Is(result.Err, ErrUnavailable) {
 			t.Fatalf("reentered stalled source: %v", result.Err)
 		}
 	}
+}
+
+func TestFullRegistryKeepsQuarantine(t *testing.T) {
+	var registry Registry
+
+	stuck := func(context.Context, *Batch) error {
+		return nil
+	}
+
+	sources := []Source{{Name: "failed", Kind: Physical, Read: stuck}}
+
+	result := registry.Collect(t.Context(), sources)[0]
+	if !errors.Is(result.Err, ErrQuarantined) {
+		t.Fatal(result.Err)
+	}
+
+	for index := range 255 {
+		registry.Collect(t.Context(), []Source{{Name: fmt.Sprint(index)}})
+	}
+
+	sources[0].Name = "overflow"
+
+	result = registry.Collect(t.Context(), sources)[0]
+	if !errors.Is(result.Err, ErrUnavailable) {
+		t.Fatal(result.Err)
+	}
+
+	sources[0].Name = "failed"
+	sources[0].Read = nil
+
+	result = registry.Collect(t.Context(), sources)[0]
+	if !errors.Is(result.Err, ErrQuarantined) {
+		t.Fatal("quarantine evicted")
+	}
+}
+
+func TestPollFairness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			registry Registry
+			blocked  atomic.Int32
+		)
+
+		release := make(chan struct{})
+		defer close(release)
+
+		slow := func(context.Context, *Result) error {
+			blocked.Add(1)
+			<-release
+
+			return ErrInactive
+		}
+
+		sources := make([]Source, sensorWorkers*2)
+		order := make([]string, 0, sensorWorkers*maxPolls)
+
+		for index := range sensorWorkers {
+			name := fmt.Sprintf("channel%d", index)
+			sources[index] = Source{Name: "slow" + name, Group: "slow", Kind: Observation, observe: slow, nextPoll: time.Now}
+
+			fast := func(context.Context, *Result) error {
+				order = append(order, name)
+
+				return ErrInactive
+			}
+
+			sources[index+sensorWorkers] = Source{Name: name, Group: "fast", Kind: Observation, observe: fast, nextPoll: time.Now}
+		}
+
+		registry.Collect(t.Context(), sources)
+		registry.Collect(t.Context(), sources[1:sensorWorkers])
+
+		if blocked.Load() != 1 || len(order) != sensorWorkers*maxPolls {
+			t.Fatalf("blocked %d, fast polls %d", blocked.Load(), len(order))
+		}
+
+		for index, name := range order {
+			if name != sources[sensorWorkers+index%sensorWorkers].Name {
+				t.Fatalf("channel %s polled out of turn at %d", name, index)
+			}
+		}
+	})
 }
 
 func TestPollLimits(t *testing.T) {
@@ -280,7 +453,9 @@ func TestPollLimits(t *testing.T) {
 		sources[index] = Source{Name: name, Kind: Observation, observe: observe, nextPoll: time.Now}
 	}
 
-	results := Collect(t.Context(), sources)
+	var registry Registry
+
+	results := registry.Collect(t.Context(), sources)
 
 	for index := range results {
 		if !errors.Is(results[index].Err, ErrInactive) {

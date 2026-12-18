@@ -1,11 +1,57 @@
 package provider
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"math"
-	"sync"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
+	"time"
 )
+
+type rawSeries struct {
+	Name    string
+	Method  string
+	Failure string
+	Times   []time.Duration
+	Values  []int64
+}
+
+type reading struct {
+	elapsed time.Duration
+	value   int64
+}
+
+type pairedStats struct {
+	count         int
+	meanLeft      float64
+	meanRight     float64
+	varianceLeft  float64
+	varianceRight float64
+	covariance    float64
+}
+
+func (stats *pairedStats) add(first, second float64) {
+	stats.count++
+
+	deltaLeft := first - stats.meanLeft
+	deltaRight := second - stats.meanRight
+
+	stats.meanLeft += deltaLeft / float64(stats.count)
+	stats.meanRight += deltaRight / float64(stats.count)
+
+	stats.varianceLeft += deltaLeft * (first - stats.meanLeft)
+	stats.varianceRight += deltaRight * (second - stats.meanRight)
+	stats.covariance += deltaLeft * (second - stats.meanRight)
+}
+
+func (stats *pairedStats) correlation() float64 {
+	return stats.covariance / math.Sqrt(stats.varianceLeft*stats.varianceRight)
+}
 
 // Test-only, marginal most-common-value estimate. Even a deterministic
 // counter can score log2(n); this is not conditional entropy or credit.
@@ -25,31 +71,13 @@ func empiricalMinEntropy(values []int64) float64 {
 
 // Pearson correlation of the common prefix. Constant series give NaN.
 func correlation(left, right []int64) float64 {
-	var (
-		meanLeft      float64
-		meanRight     float64
-		varianceLeft  float64
-		varianceRight float64
-		covariance    float64
-	)
+	var stats pairedStats
 
 	for index := range min(len(left), len(right)) {
-		first := float64(left[index])
-		second := float64(right[index])
-
-		deltaLeft := first - meanLeft
-		deltaRight := second - meanRight
-
-		meanLeft += deltaLeft / float64(index+1)
-		meanRight += deltaRight / float64(index+1)
-
-		varianceLeft += deltaLeft * (first - meanLeft)
-		varianceRight += deltaRight * (second - meanRight)
-
-		covariance += deltaLeft * (second - meanRight)
+		stats.add(float64(left[index]), float64(right[index]))
 	}
 
-	return covariance / math.Sqrt(varianceLeft*varianceRight)
+	return stats.correlation()
 }
 
 func agreement(left, right []int64) float64 {
@@ -104,64 +132,56 @@ func TestAssessment(t *testing.T) {
 	}
 }
 
-// Use native symbols, not serialized padding, timestamps or hashes.
-func rawSymbols(result *Result) []int64 {
-	values := make([]int64, result.Samples)
-
-	for index := range values {
-		switch {
-		case result.Source.Kind != Observation:
-			values[index] = int64(result.Data[index])
-		case result.Source.Name == "clock-comparison":
-			values[index] = int64(binary.LittleEndian.Uint64(result.Data[index*32+8:]))
-		default:
-			values[index] = int64(binary.LittleEndian.Uint64(result.Data[index*8:]))
-		}
-	}
-
-	return values
-}
-
-// Recreate collectors and their state on each start. Compare simultaneous
-// runs by sample index, not wall time. These diagnostics are deliberately
-// non-gating; include partial series from rejected trials as well.
+// Only the harness is gating. Compare restarts by identity and sequence
+// position; compare concurrent sources by monotonic acquisition time.
 func TestRawCollectors(t *testing.T) {
 	if testing.Short() {
 		t.Skip("cold starts allocate fresh working sets")
 	}
 
-	var previous [][]int64
-
-	for restart := range 3 {
-		sources := appendTiming(appendCPU(nil))
-		results := make([]Result, len(sources))
-		series := make([][]int64, len(sources))
-		start := make(chan struct{})
-
-		var group sync.WaitGroup
-
-		for index, source := range sources {
-			group.Go(func() {
-				var state history
-
-				result := &results[index]
-				result.Source = source
-				<-start
-				result.Err = state.collect(t.Context(), result)
-			})
+	if os.Getenv("RNGINX_RAW_CHILD") == "1" {
+		err := json.NewEncoder(os.Stdout).Encode(rawTrial(t.Context()))
+		if err != nil {
+			t.Fatal(err)
 		}
 
-		close(start)
-		group.Wait()
+		return
+	}
 
-		for index := range results {
-			result := &results[index]
-			values := rawSymbols(result)
-			series[index] = values
-			clear(result.Data)
+	previous := make(map[string][]int64)
+
+	for restart := range 3 {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+
+		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRawCollectors$")
+		child.Env = append(os.Environ(), "RNGINX_RAW_CHILD=1")
+
+		output, err := child.Output()
+		cancel()
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var series []rawSeries
+
+		err = json.NewDecoder(bytes.NewReader(output)).Decode(&series)
+		clear(output)
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		current := make(map[string][]int64, len(series))
+
+		for index := range series {
+			trial := &series[index]
+
+			values := trial.Values
+			current[trial.Name] = values
 
 			if len(values) < 2 {
-				t.Logf("%s: %v", result.Source.Name, result.Err)
+				t.Logf("start=%d %s %s n=%d %s", restart, trial.Name, trial.Method, len(values), trial.Failure)
 
 				continue
 			}
@@ -169,28 +189,256 @@ func TestRawCollectors(t *testing.T) {
 			period, peak := strongestPeriod(values)
 			auto := correlation(values, values[1:])
 
-			t.Logf("start=%d %s n=%d Hmcv=%.3f lag1=%.3f peak-match=%.3f@%d err=%v", restart, result.Source.Name, len(values), empiricalMinEntropy(values), auto, peak, period, result.Err)
+			t.Logf("start=%d %s %s n=%d marginal-log2(1/pmax)=%.3f lag1=%.3f peak-match=%.3f@%d %s", restart, trial.Name, trial.Method, len(values), empiricalMinEntropy(values), auto, peak, period, trial.Failure)
 
-			if previous != nil {
-				t.Logf("%s restart match=%.3f r=%.3f", result.Source.Name, agreement(values, previous[index]), correlation(values, previous[index]))
+			prior := previous[trial.Name]
+			if len(prior) > 1 {
+				t.Logf("%s restart n=%d match=%.3f r=%.3f", trial.Name, min(len(values), len(prior)), agreement(values, prior), correlation(values, prior))
 			}
 
-			for other, peer := range series[:index] {
-				if len(peer) > 1 {
-					t.Logf("%s/%s r=%.3f", sources[other].Name, result.Source.Name, correlation(peer, values))
-				}
-			}
+			logOverlap(t, trial, series[:index])
 		}
 
 		for _, values := range previous {
 			clear(values)
 		}
 
-		previous = series
+		previous = current
 	}
 
 	for _, values := range previous {
 		clear(values)
+	}
+}
+
+// Retain partial trials, including unchanged telemetry and rejected data.
+// A timed-out worker may outlive Collect: use bounded, private channels
+// and only consume the completed prefix, without waiting for a close.
+func rawTrial(ctx context.Context) []rawSeries {
+	sources := DiscoverContext(ctx)
+	streams := make([]chan reading, len(sources))
+	start := time.Now()
+	sensors := false
+
+	for index, source := range sources {
+		limit := jitterSamples
+
+		if source.nextPoll != nil {
+			sensors = true
+			limit = maxPolls
+		}
+
+		stream := make(chan reading, limit)
+		streams[index] = stream
+
+		if source.Kind == Observation {
+			sources[index].observe = func(ctx context.Context, result *Result) error {
+				result.trace = func(first int64, rest []byte) {
+					stream <- reading{time.Since(start), nativeObservation(result.Method, first, rest)}
+				}
+
+				return source.observe(ctx, result)
+			}
+		} else if source.Read != nil {
+			sources[index].Read = func(ctx context.Context, batch *Batch) error {
+				err := source.Read(ctx, batch)
+				if err == nil {
+					elapsed := time.Since(start)
+
+					for _, value := range batch {
+						stream <- reading{elapsed, int64(value)}
+					}
+				}
+
+				return err
+			}
+		}
+	}
+
+	if sensors {
+		// Keep the ordinary polling scheduler awake for a bounded trial.
+		wait := func(ctx context.Context, _ *Result) error {
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ctx.Done():
+			}
+
+			return ErrInactive
+		}
+
+		sources = append(sources, Source{Name: "test-wait", Kind: Observation, observe: wait})
+	}
+
+	var registry Registry
+
+	results := registry.Collect(ctx, sources)
+	defer Clear(results)
+
+	series := make([]rawSeries, len(streams))
+
+	for index, stream := range streams {
+		result := &results[index]
+		trial := &series[index]
+
+		trial.Name = result.Source.Name
+		trial.Method = result.Method
+
+		if result.Err != nil {
+			trial.Failure = result.Err.Error()
+		}
+
+		trial.Values = make([]int64, len(stream))
+		trial.Times = make([]time.Duration, len(trial.Values))
+
+		for position := range trial.Values {
+			item := <-stream
+			trial.Times[position] = item.elapsed
+			trial.Values[position] = item.value
+		}
+	}
+
+	return series
+}
+
+func nativeObservation(method string, first int64, rest []byte) int64 {
+	if len(rest) == 0 {
+		return first // timing delta or parsed sensor reading
+	}
+
+	second := int64(binary.LittleEndian.Uint64(rest))
+
+	if !strings.HasPrefix(method, "PTP ") {
+		return second // relative phase
+	}
+
+	// Device offset relative to the paired system time or bracket midpoint.
+	if method != "PTP precise" {
+		after := int64(binary.LittleEndian.Uint64(rest[8:]))
+		second += (after - second) / 2
+	}
+
+	return first - second
+}
+
+func TestNativeObservation(t *testing.T) {
+	rest := binary.LittleEndian.AppendUint64(nil, 100)
+	rest = binary.LittleEndian.AppendUint64(rest, 110)
+	rest = binary.LittleEndian.AppendUint64(rest, 999)
+
+	if nativeObservation("sensor", -7, nil) != -7 || nativeObservation("phase", 109, rest) != 100 {
+		t.Fatal("wrong native symbol")
+	}
+
+	if nativeObservation("PTP precise", 109, rest) != 9 || nativeObservation("PTP extended", 109, rest) != 4 || nativeObservation("PTP bracketed", 109, rest) != 4 {
+		t.Fatal("wrong clock reference")
+	}
+}
+
+func logOverlap(t *testing.T, trial *rawSeries, peers []rawSeries) {
+	best := math.NaN()
+
+	var (
+		name     string
+		width    time.Duration
+		count    int
+		compared int
+	)
+
+	for index := range peers {
+		peer := &peers[index]
+		bin := 10 * time.Microsecond
+
+		if strings.HasPrefix(trial.Method, "sensor") || strings.HasPrefix(peer.Method, "sensor") {
+			bin = time.Millisecond
+		}
+
+		score, overlap := alignedCorrelation(trial, peer, bin)
+		if overlap < 3 || math.IsNaN(score) {
+			continue
+		}
+
+		compared++
+
+		if math.IsNaN(best) || math.Abs(score) > math.Abs(best) {
+			best = score
+			count = overlap
+			name = peer.Name
+			width = bin
+		}
+	}
+
+	if compared > 0 {
+		t.Logf("%s aligned peers=%d strongest=%s r=%.3f shared bins=%d width=%s", trial.Name, compared, name, best, count, width)
+	} else if len(peers) > 0 {
+		t.Logf("%s no varying peer with >=3 shared bins", trial.Name)
+	}
+}
+
+// Match only occupied bins. A whole hardware transaction has one read
+// time; its bytes must not masquerade as 64 separate time points.
+func alignedCorrelation(left, right *rawSeries, width time.Duration) (float64, int) {
+	var (
+		stats pairedStats
+		one   int
+		two   int
+	)
+
+	for one < len(left.Times) && two < len(right.Times) {
+		bin := left.Times[one] / width
+		other := right.Times[two] / width
+
+		if bin < other {
+			one++
+
+			continue
+		}
+
+		if other < bin {
+			two++
+
+			continue
+		}
+
+		first, nextLeft := binMean(left, one, width)
+		second, nextRight := binMean(right, two, width)
+
+		stats.add(first, second)
+
+		one = nextLeft
+		two = nextRight
+	}
+
+	return stats.correlation(), stats.count
+}
+
+func binMean(series *rawSeries, start int, width time.Duration) (float64, int) {
+	bin := series.Times[start] / width
+	end := start
+
+	var total float64
+
+	for end < len(series.Times) && series.Times[end]/width == bin {
+		total += float64(series.Values[end])
+		end++
+	}
+
+	return total / float64(end-start), end
+}
+
+func TestAlignedCorrelation(t *testing.T) {
+	left := rawSeries{Times: []time.Duration{1, 12, 12, 20, 32}, Values: []int64{100, 2, 4, 4, 5}}
+	right := rawSeries{Times: []time.Duration{10, 22, 38, 40}, Values: []int64{6, 8, 10, -99}}
+
+	score, overlap := alignedCorrelation(&left, &right, 10)
+	if score != 1 || overlap != 3 {
+		t.Fatalf("aligned r=%g n=%d", score, overlap)
+	}
+
+	right.Times = right.Times[3:]
+
+	score, overlap = alignedCorrelation(&left, &right, 10)
+	if !math.IsNaN(score) || overlap != 0 {
+		t.Fatal("disjoint observations paired")
 	}
 }
 
