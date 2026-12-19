@@ -6,6 +6,8 @@ import (
 )
 
 const (
+	EvidenceVersion = "v1"
+
 	Validated             Assurance = "Validated"
 	Qualified             Assurance = "Qualified"
 	AssuranceSupplemental Assurance = "Supplemental"
@@ -41,6 +43,8 @@ type entropyBound struct {
 	reference string
 	bits      int
 }
+
+var ErrGroupSelected = errors.New("dependency group already selected")
 
 func (source Source) Provenance() Provenance {
 	if source.Origin != "" {
@@ -129,7 +133,7 @@ func (policy *PhysicalPolicy) Select(results []Result) (WindowAssurance, error) 
 	for index := range results {
 		result := &results[index]
 		if result.Err == nil && policy.groups[result.Source.Group] != index {
-			result.Err = errors.New("dependency group already selected")
+			result.Err = ErrGroupSelected
 		}
 
 		if result.Err != nil {

@@ -1,15 +1,10 @@
 package provider
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
-	"fmt"
+	"errors"
 	"math"
-	"os"
-	"os/exec"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,7 +15,11 @@ import (
 // estimate of independent entropy.
 const assessmentFloor = 32
 
-const assessmentRounds = 6
+const (
+	assessmentRounds = 6
+	hardwareRounds   = 4
+	hardwareBin      = 2 * time.Millisecond
+)
 
 type rawSeries struct {
 	Name      string
@@ -30,6 +29,12 @@ type rawSeries struct {
 	Truncated bool
 	Attempts  int
 	Rejected  int
+	Reasons   map[string]int
+	Latency   time.Duration
+	ReadTime  time.Duration
+	Expected  int
+	Group     string
+	Evidence  string
 	Times     []time.Duration
 	Values    []int64
 }
@@ -43,6 +48,9 @@ type capture struct {
 	planned   int
 	attempts  int
 	rejected  int
+	reasons   map[string]int
+	latency   time.Duration
+	readTime  atomic.Int64
 	stream    chan reading
 	lanes     []capture
 	truncated atomic.Bool
@@ -59,13 +67,37 @@ type pairedStats struct {
 
 func (tap *capture) record(result *Result) {
 	tap.attempts++
+	tap.latency += result.Duration
 
 	if result.Err != nil {
 		tap.rejected++
+
+		if tap.reasons == nil {
+			tap.reasons = make(map[string]int)
+		}
+
+		tap.reasons[rejection(result.Err)]++
 	}
 
 	for index := range tap.lanes {
 		tap.lanes[index].record(result)
+	}
+}
+
+func rejection(err error) string {
+	switch {
+	case errors.Is(err, ErrInactive):
+		return "inactive"
+	case errors.Is(err, ErrUnavailable):
+		return "unavailable"
+	case errors.Is(err, ErrQuarantined):
+		return "quarantined"
+	case errors.Is(err, errTimer):
+		return "timer"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "timeout/canceled"
+	default:
+		return "read/check failure"
 	}
 }
 
@@ -122,8 +154,8 @@ func (trial *rawSeries) iidMarginalEstimate(entropy float64) (float64, string) {
 		return math.NaN(), "truncated capture"
 	case trial.Planned <= 0:
 		return math.NaN(), "adaptive or unspecified capture size"
-	case trial.Failure != "" || trial.Rejected != 0 || trial.Attempts != 1:
-		return math.NaN(), "failed, rejected or repeated collection"
+	case trial.Failure != "" || trial.Rejected != 0 || trial.Attempts != max(1, trial.Expected):
+		return math.NaN(), "failed, rejected or unplanned collection"
 	case count != trial.Planned || len(trial.Times) != count:
 		return math.NaN(), "capture does not match fixed plan"
 	case count < assessmentFloor:
@@ -165,7 +197,7 @@ func strongestPeriod(values []int64) (int, float64) {
 		peak   float64
 	)
 
-	for lag := 1; lag <= len(values)/2; lag++ {
+	for lag := 1; lag <= min(64, len(values)/2); lag++ {
 		score := agreement(values, values[lag:])
 		if score > peak {
 			period = lag
@@ -251,122 +283,29 @@ func TestIIDEligibility(t *testing.T) {
 	}
 }
 
-// Only the harness is gating. Compare restarts by identity and sequence
-// position; compare concurrent sources by monotonic acquisition time.
-func TestRawCollectors(t *testing.T) {
-	if testing.Short() {
-		t.Skip("cold starts allocate fresh working sets")
-	}
-
-	if os.Getenv("rngx_RAW_CHILD") == "1" {
-		err := json.NewEncoder(os.Stdout).Encode(rawTrial(t.Context()))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		return
-	}
-
-	t.Logf("machine=%q workload=%q target=%s/%s procs=%d; descriptive only, IID unverified", os.Getenv("RNGX_MACHINE"), os.Getenv("RNGX_WORKLOAD"), runtime.GOOS, runtime.GOARCH, runtime.GOMAXPROCS(0))
-
-	previous := make(map[string][]int64)
-
-	for restart := range 3 {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-
-		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRawCollectors$")
-		child.Env = append(os.Environ(), "rngx_RAW_CHILD=1")
-
-		output, err := child.Output()
-		cancel()
-
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		var series []rawSeries
-
-		err = json.NewDecoder(bytes.NewReader(output)).Decode(&series)
-		clear(output)
-
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		current := make(map[string][]int64, len(series))
-
-		for index := range series {
-			trial := &series[index]
-
-			values := trial.Values
-			current[trial.Name] = values
-			t.Logf("start=%d %s rejected=%d/%d", restart, trial.Name, trial.Rejected, trial.Attempts)
-
-			if len(values) < 2 {
-				t.Logf("start=%d %s %s n=%d IID estimate unavailable: insufficient samples %s", restart, trial.Name, trial.Method, len(values), trial.Failure)
-
-				continue
-			}
-
-			var stats pairedStats
-
-			for _, value := range values {
-				stats.add(float64(value), 0)
-			}
-
-			period, peak := strongestPeriod(values)
-			deviation := math.Sqrt(stats.varianceLeft / float64(len(values)-1))
-			entropy := empiricalMinEntropy(values)
-			adjusted, reason := trial.iidMarginalEstimate(entropy)
-			confidence := "IID estimate unavailable: " + reason
-
-			if reason == "" {
-				confidence = fmt.Sprintf("iid-only-lower99=%.3f", adjusted)
-			}
-
-			auto := correlation(values, values[1:])
-
-			t.Logf("start=%d %s %s n=%d sd=%.3g marginal-log2(1/pmax)=%.3f %s lag1=%.3f peak-match=%.3f@%d %s", restart, trial.Name, trial.Method, len(values), deviation, entropy, confidence, auto, peak, period, trial.Failure)
-
-			prior := previous[trial.Name]
-			if min(len(prior), len(values)) >= assessmentFloor {
-				t.Logf("%s restart n=%d match=%.3f r=%.3f", trial.Name, min(len(values), len(prior)), agreement(values, prior), correlation(values, prior))
-			}
-
-			logOverlap(t, trial, series[:index])
-		}
-
-		for _, values := range previous {
-			clear(values)
-		}
-
-		previous = current
-	}
-
-	for _, values := range previous {
-		clear(values)
-	}
-}
-
 // Retain partial trials, including unchanged telemetry and rejected data.
 // A timed-out worker may outlive Collect: use bounded, private channels
 // and only consume the completed prefix, without waiting for a close.
-func rawTrial(ctx context.Context) []rawSeries {
-	return assess(ctx, DiscoverContext(ctx))
+func assess(ctx context.Context, sources []Source) []rawSeries {
+	var registry Registry
+
+	return assessWindow(ctx, &registry, sources)
 }
 
-func assess(ctx context.Context, sources []Source) []rawSeries {
+func assessWindow(ctx context.Context, registry *Registry, original []Source) []rawSeries {
+	sources := append([]Source(nil), original...)
 	captures := make([]capture, len(sources))
 
 	start := time.Now()
 	sensors := false
 	repeat := make([]int, 0, len(sources))
+	hardware := make([]int, 0, len(sources))
 
 	for index, source := range sources {
 		limit := jitterSamples
 
 		if source.Kind != Observation {
-			limit = WindowBytes
+			limit = hardwareRounds * WindowBytes
 		}
 
 		if source.nextPoll != nil {
@@ -382,10 +321,10 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 		tap := &captures[index]
 		tap.stream = make(chan reading, limit)
 
-		// A buffer limit is not a sampling plan. Only a single direct
-		// hardware read sequence is known here to require exactly one window.
+		// Adaptive observation buffers are limits, never sampling plans.
 		if source.Kind != Observation && source.Read != nil && source.nextPoll == nil && source.burst == nil {
-			tap.planned = WindowBytes
+			tap.planned = hardwareRounds * WindowBytes
+			hardware = append(hardware, index)
 		}
 
 		if len(source.lanes) > 0 {
@@ -428,9 +367,23 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 			}
 		} else if source.Read != nil {
 			sources[index].Read = func(ctx context.Context, batch *Batch) error {
+				// Aim for the same occupied bins, but always use actual
+				// completion times. Never invent points for missed slots.
+				next := start.Add(time.Since(start).Truncate(hardwareBin) + hardwareBin)
+
+				select {
+				case <-time.After(time.Until(next)):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+
+				before := time.Now()
 				err := source.Read(ctx, batch)
+				completed := time.Now()
+				tap.readTime.Add(int64(completed.Sub(before)))
+
 				if err == nil {
-					elapsed := time.Since(start)
+					elapsed := completed.Sub(start)
 
 					for _, value := range batch {
 						tap.offer(elapsed, int64(value))
@@ -456,8 +409,6 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 		sources = append(sources, Source{Name: "test-wait", Kind: Observation, observe: wait})
 	}
 
-	var registry Registry
-
 	results := registry.Collect(ctx, sources)
 	Clear(results)
 
@@ -465,29 +416,39 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 		captures[index].record(&results[index])
 	}
 
-	// Repeat only short polled series. Keep one monotonic origin, one
-	// health registry and the same baselines across all rounds.
-	if len(repeat) != 0 {
-		polls := make([]Source, 0, len(repeat)+1)
+	indices := make([]int, 0, len(repeat)+len(hardware))
+	polls := make([]Source, 0, cap(indices)+1)
 
-		for _, index := range repeat {
+	for iteration := 1; iteration < max(assessmentRounds, hardwareRounds) && ctx.Err() == nil; iteration++ {
+		indices = indices[:0]
+		polls = polls[:0]
+
+		if iteration < hardwareRounds {
+			indices = append(indices, hardware...)
+		}
+
+		if iteration < assessmentRounds {
+			indices = append(indices, repeat...)
+		}
+
+		if len(indices) == 0 {
+			break
+		}
+
+		for _, index := range indices {
 			polls = append(polls, sources[index])
 		}
 
-		polls = append(polls, sources[len(sources)-1])
+		if iteration < assessmentRounds && len(repeat) > 0 {
+			polls = append(polls, sources[len(sources)-1])
+		}
 
-		for range assessmentRounds - 1 {
-			if ctx.Err() != nil {
-				break
-			}
+		round := registry.Collect(ctx, polls)
+		Clear(round)
 
-			round := registry.Collect(ctx, polls)
-			Clear(round)
-
-			for position, index := range repeat {
-				captures[index].record(&round[position])
-				results[index] = round[position]
-			}
+		for position, index := range indices {
+			captures[index].record(&round[position])
+			results[index] = round[position]
 		}
 	}
 
@@ -526,9 +487,18 @@ func (tap *capture) offerBurst(elapsed time.Duration, total int64, record []byte
 
 func (tap *capture) series(name string, result *Result) rawSeries {
 	trial := rawSeries{Name: name, Method: result.Method, Attempts: tap.attempts, Rejected: tap.rejected, Planned: tap.planned, Truncated: tap.truncated.Load()}
+	trial.Reasons = tap.reasons
+	trial.Latency = tap.latency
+	trial.ReadTime = time.Duration(tap.readTime.Load())
+	trial.Group = result.Source.Group
+	trial.Evidence = result.Source.Evidence
+
+	if tap.planned > 0 {
+		trial.Expected = hardwareRounds
+	}
 
 	if result.Err != nil {
-		trial.Failure = result.Err.Error()
+		trial.Failure = rejection(result.Err)
 	}
 
 	if trial.Truncated {
@@ -590,46 +560,6 @@ func TestNativeObservation(t *testing.T) {
 
 	if nativeObservation("PTP precise", 109, rest) != 9 || nativeObservation("PTP extended", 109, rest) != 4 || nativeObservation("PTP bracketed", 109, rest) != 4 {
 		t.Fatal("wrong clock reference")
-	}
-}
-
-func logOverlap(t *testing.T, trial *rawSeries, peers []rawSeries) {
-	best := math.NaN()
-
-	var (
-		name     string
-		width    time.Duration
-		count    int
-		compared int
-	)
-
-	for index := range peers {
-		peer := &peers[index]
-		bin := 10 * time.Microsecond
-
-		if strings.HasPrefix(trial.Method, "sensor") || strings.HasPrefix(peer.Method, "sensor") {
-			bin = time.Millisecond
-		}
-
-		score, overlap := alignedCorrelation(trial, peer, bin)
-		if overlap < assessmentFloor || math.IsNaN(score) {
-			continue
-		}
-
-		compared++
-
-		if math.IsNaN(best) || math.Abs(score) > math.Abs(best) {
-			best = score
-			count = overlap
-			name = peer.Name
-			width = bin
-		}
-	}
-
-	if compared > 0 {
-		t.Logf("%s aligned peers=%d strongest=%s r=%.3f shared bins=%d width=%s", trial.Name, compared, name, best, count, width)
-	} else if len(peers) > 0 {
-		t.Logf("%s insufficient overlap or variation (need >=%d shared bins)", trial.Name, assessmentFloor)
 	}
 }
 

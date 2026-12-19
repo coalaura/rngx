@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coalaura/rngx/internal/generator"
 	"github.com/coalaura/rngx/internal/provider"
 )
 
@@ -47,12 +49,16 @@ func TestDiagnostics(t *testing.T) {
 		}
 
 		text := diagnostics.String()
+		if strings.Contains(text, "\x1b") {
+			t.Fatal("redirected diagnostics contain escape sequences")
+		}
+
 		fields := []string{"group=", "provenance=", "assurance=", "entropy=unverified", "fresh_bytes=", "checks=", "rejected=", "conditioning=", "status=" + status}
 
 		if option == "--sources" {
 			fields = append(fields, "mode=probe", "conditioning=none", "consumed_bytes=0 output_bytes=0 stdout_bytes=0")
 		} else {
-			fields = append(fields, "mode=secure", "os_seed_bytes=48", "output_bytes=32 stdout_bytes=44")
+			fields = append(fields, "mode=secure", "os_seed_bytes=48", "contributions=", "output_bytes=32 stdout_bytes=44")
 		}
 
 		if strings.Contains(text, "sha3_full_entropy_target") || strings.Contains(text, "minimum_assurance") {
@@ -63,6 +69,48 @@ func TestDiagnostics(t *testing.T) {
 			if !strings.Contains(text, field) {
 				t.Errorf("%s missing %s on stderr", option, field)
 			}
+		}
+	}
+}
+
+func TestInventoryAndContributions(t *testing.T) {
+	var summary diagnostics
+
+	source := provider.Source{Name: "fixture", Group: "cpu-rng", Kind: provider.Generated, Exclusion: "DRBG output"}
+	status := provider.Status{Source: source, FreshBytes: provider.WindowBytes}
+
+	for range 100 {
+		summary.consume(status, provider.WindowBytes)
+		summary.report(status)
+	}
+
+	summary.report(provider.Status{Source: source, Err: errors.Join(provider.ErrQuarantined, errors.New("private details"))})
+	summary.report(provider.Status{Source: source, Err: provider.ErrQuarantined})
+
+	states := map[string]error{"unavailable": provider.ErrUnavailable, "inactive": provider.ErrInactive, "excluded": generator.ErrExcluded, "failed:read": errors.New("private details")}
+
+	for name, err := range states {
+		summary.report(provider.Status{Source: provider.Source{Name: "test-" + name, Group: "other"}, Err: err})
+	}
+
+	var output bytes.Buffer
+
+	summary.display(&output, false, false, nil)
+
+	text := output.String()
+	if strings.Count(text, `"fixture"`) != 1 || strings.Count(text, "group=") != 2 || strings.Contains(text, "private details") {
+		t.Fatal(text)
+	}
+
+	fields := []string{"failed:health Supplemental", "contributions=100 consumed=204800 collected=204800 rejected=2", "contributor_losses=1", "physical=no", `excluded: "DRBG output"`}
+
+	for name := range states {
+		fields = append(fields, name+strings.Repeat(" ", 14-len(name))+"Rejected")
+	}
+
+	for _, field := range fields {
+		if !strings.Contains(text, field) {
+			t.Fatalf("missing %q: %s", field, text)
 		}
 	}
 }

@@ -25,6 +25,7 @@ const (
 type Generator struct {
 	Sources  []provider.Source
 	Report   func(provider.Status)
+	Consumed func(provider.Status, int) // One input to SHA3, before any output write.
 	Stats    *Stats
 	registry *provider.Registry
 }
@@ -38,7 +39,9 @@ type Stats struct {
 
 var (
 	ErrNoPhysical = errors.New("no qualified physical source available")
-	osRead        = make(chan struct{}, 1)
+	ErrExcluded   = errors.New("excluded from physical selection")
+
+	osRead = make(chan struct{}, 1)
 )
 
 func (generator Generator) Secure(ctx context.Context, output io.Writer, count int64) error {
@@ -76,7 +79,7 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 			reasons = append(reasons, source.Name+": "+reason)
 
 			if generator.Report != nil {
-				generator.Report(provider.Status{Source: source, Err: errors.New(reason)})
+				generator.Report(provider.Status{Source: source, Err: ErrExcluded})
 			}
 		}
 	}
@@ -349,6 +352,10 @@ func (generator Generator) condition(output []byte, domain string, results []pro
 
 		if generator.Stats != nil {
 			generator.Stats.ConsumedBytes += uint64(len(data))
+		}
+
+		if generator.Consumed != nil {
+			generator.Consumed(result.Status, len(data))
 		}
 
 		clear(data)

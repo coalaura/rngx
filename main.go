@@ -26,6 +26,10 @@ type diagnostics struct {
 	generator.Stats
 	accepted, rejected, collected, hardwareRead uint64
 	stdout                                      countingWriter
+	rows                                        map[string]*sourceRow
+	families                                    map[string][]*sourceRow
+	groups                                      []string
+	losses                                      uint64
 }
 
 type countingWriter struct {
@@ -46,50 +50,6 @@ func (writer *countingWriter) Write(data []byte) (int, error) {
 	return written, err
 }
 
-func (summary *diagnostics) report(status provider.Status) {
-	source := status.Source
-	assurance := status.Assurance()
-	checks := "incomplete"
-	summary.collected += uint64(status.FreshBytes)
-
-	if source.Kind != provider.Observation {
-		summary.hardwareRead += uint64(status.Samples)
-	}
-
-	if status.FreshBytes > 0 {
-		checks = "activity,series-replay"
-
-		if source.Kind != provider.Observation {
-			checks = "repetition,proportion,words,lanes,bias(64/512/2048),periodicity,replay"
-		}
-	}
-
-	bound := "unverified"
-
-	bits := status.EntropyBits()
-	if bits > 0 {
-		bound = fmt.Sprintf(">=%d bits/%d B", bits, provider.InputBytes)
-	}
-
-	detail := fmt.Sprintf("%q [%s, group=%q, provenance=%q, assurance=%s, entropy=%s]", source.Name, source.Kind, source.Group, source.Provenance(), assurance, bound)
-	detail += fmt.Sprintf(" method=%q samples=%d fresh_bytes=%d checks=%s duration=%s", status.Method, status.Samples, status.FreshBytes, checks, status.Duration)
-
-	if source.Exclusion != "" {
-		detail += fmt.Sprintf(" physical_exclusion=%q", source.Exclusion)
-	}
-
-	if assurance == provider.Rejected {
-		summary.rejected++
-		log.Warnf("%s: rejected: %v\n", detail, status.Err)
-
-		return
-	}
-
-	summary.accepted++
-
-	log.Infof("%s: passed\n", detail)
-}
-
 func (summary *diagnostics) line(physical, probe bool, err error) string {
 	mode := "secure"
 	status := "success"
@@ -99,7 +59,7 @@ func (summary *diagnostics) line(physical, probe bool, err error) string {
 	case probe:
 		mode = "probe"
 		status = "probe-only"
-		detail = "conditioning=none"
+		detail = "conditioning=none local_entropy=unverified"
 	case physical:
 		mode = "physical"
 		minimum := summary.Minimum
@@ -115,7 +75,7 @@ func (summary *diagnostics) line(physical, probe bool, err error) string {
 
 		detail = fmt.Sprintf("conditioning=SHA3-256 minimum_assurance=%s contributor_losses=%d input_entropy_bound=%q sha3_full_entropy_target=%d bits/block", minimum, summary.ContributorLosses, bound, provider.TargetBits)
 	default:
-		detail = fmt.Sprintf("conditioning=%q os_seed_bytes=%d local_entropy=unverified", "SHA3-256 local input + mandatory OS randomness, HMAC_DRBG-SHA-256", summary.OSSeedBytes)
+		detail = fmt.Sprintf("conditioning=%q os_seed_bytes=%d contributor_losses=%d local_entropy=unverified", "SHA3-256 local input + mandatory OS randomness, HMAC_DRBG-SHA-256", summary.OSSeedBytes, summary.losses)
 	}
 
 	if err != nil {
@@ -169,7 +129,7 @@ func command(output io.Writer) *cli.Command {
 			&cli.BoolFlag{
 				Name:    "verbose",
 				Aliases: []string{"v"},
-				Usage:   "report source health on stderr while generating",
+				Usage:   "summarize contributions and generation on stderr",
 			},
 		},
 		Action: func(ctx context.Context, command *cli.Command) error {
@@ -208,7 +168,7 @@ func command(output io.Writer) *cli.Command {
 					summary.report(results[index].Status)
 				}
 
-				log.Infoln(summary.line(physical, true, ctx.Err()))
+				summary.display(os.Stderr, physical, true, ctx.Err())
 
 				return ctx.Err()
 			}
@@ -217,6 +177,7 @@ func command(output io.Writer) *cli.Command {
 
 			if verbose {
 				stream.Report = summary.report
+				stream.Consumed = summary.consume
 				stream.Stats = &summary.Stats
 			}
 
@@ -232,7 +193,7 @@ func command(output io.Writer) *cli.Command {
 			}
 
 			if verbose {
-				log.Infoln(summary.line(physical, false, err))
+				summary.display(os.Stderr, physical, false, err)
 			}
 
 			return err

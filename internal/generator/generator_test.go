@@ -319,6 +319,15 @@ func TestPhysicalSourceDegradation(t *testing.T) {
 	failing.Group = failing.Name
 
 	stream := Generator{Sources: []provider.Source{stable, failing}, Stats: new(Stats), registry: new(provider.Registry)}
+	contributions := make(map[string]int)
+
+	stream.Consumed = func(status provider.Status, count int) {
+		if status.Assurance() != provider.Qualified || count != provider.InputBytes {
+			t.Fatal("unexpected physical contribution")
+		}
+
+		contributions[status.Source.Name]++
+	}
 
 	stream.Report = func(status provider.Status) {
 		if status.Assurance() == provider.Rejected {
@@ -334,6 +343,10 @@ func TestPhysicalSourceDegradation(t *testing.T) {
 	expected := Stats{Minimum: provider.Qualified, ContributorLosses: 1, OutputBytes: 1025, ConsumedBytes: 3*2048 + 128}
 	if *stream.Stats != expected {
 		t.Fatalf("degraded stream: %+v", stream.Stats)
+	}
+
+	if contributions["stable"] != 33 || contributions["failing"] != 16 {
+		t.Fatalf("wrong per-block contribution counts: %v", contributions)
 	}
 
 	// Independent vector: SHA3-256 over framed, successive 128-byte

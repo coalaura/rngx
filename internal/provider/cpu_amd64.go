@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"encoding/binary"
 	"runtime"
+	"strings"
 
 	"golang.org/x/sys/cpu"
 )
@@ -61,11 +63,43 @@ func appendCPU(sources []Source) []Source {
 	}
 
 	random := features&(1<<30) != 0 && cpu.X86.HasRDRAND
+	evidence := "ineligible"
+
+	if reason == "" {
+		vendor := "AuthenticAMD"
+
+		if intel {
+			vendor = "GenuineIntel"
+		}
+
+		evidence = seedEvidence(seedRecords[:], vendor, signature, processorBrand())
+	}
 
 	return append(sources,
-		Source{Name: "rdseed", Group: group, Kind: kind, Origin: origin, Exclusion: reason, Read: instruction(supported && !broken, rdseed)},
+		Source{Name: "rdseed", Group: group, Kind: kind, Origin: origin, Evidence: evidence, Exclusion: reason, Read: instruction(supported && !broken, rdseed)},
 		Source{Name: "rdrand", Group: group, Kind: Generated, Exclusion: "DRBG output", Read: instruction(random, rdrand)},
 	)
+}
+
+func processorBrand() string {
+	maximum, _, _, _ := cpuid(0x80000000)
+	if maximum < 0x80000004 {
+		return ""
+	}
+
+	var brand [48]byte
+
+	for index := range 3 {
+		first, second, third, fourth := cpuid(0x80000002 + uint32(index))
+
+		part := brand[index*16:]
+		binary.LittleEndian.PutUint32(part, first)
+		binary.LittleEndian.PutUint32(part[4:], second)
+		binary.LittleEndian.PutUint32(part[8:], third)
+		binary.LittleEndian.PutUint32(part[12:], fourth)
+	}
+
+	return strings.Trim(string(brand[:]), " \x00")
 }
 
 func seedExclusion(host string, qualified, supported, broken bool) string {

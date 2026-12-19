@@ -31,6 +31,7 @@ type Source struct {
 	Group     string
 	Kind      Kind
 	Origin    Provenance
+	Evidence  string // Diagnostic only. Never an entropyBound.
 	bound     *entropyBound
 	Exclusion string // Why this hardware path cannot supply direct physical output.
 	Read      func(context.Context, *Batch) error
