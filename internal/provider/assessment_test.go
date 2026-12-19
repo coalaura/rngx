@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -17,12 +18,19 @@ const assessmentFloor = 32
 
 const (
 	assessmentRounds = 6
+	sensorLimit      = 2 * assessmentFloor
+	sensorBudget     = 10 * time.Second
 	hardwareRounds   = 4
 	hardwareBin      = 2 * time.Millisecond
 )
 
 type rawSeries struct {
 	Name      string
+	Base      string
+	Kind      Kind
+	Assurance Assurance
+	Candidate bool
+	Exclusion string
 	Method    string
 	Failure   string
 	Planned   int // Zero means no predetermined fixed size.
@@ -296,8 +304,9 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 	sources := append([]Source(nil), original...)
 	captures := make([]capture, len(sources))
 
+	var sensors []int
+
 	start := time.Now()
-	sensors := false
 	repeat := make([]int, 0, len(sources))
 	hardware := make([]int, 0, len(sources))
 
@@ -308,14 +317,12 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 			limit = hardwareRounds * WindowBytes
 		}
 
-		if source.nextPoll != nil {
-			sensors = true
-			limit = maxPolls
-		}
-
 		if source.burst != nil {
 			repeat = append(repeat, index)
-			limit *= assessmentRounds
+			limit = maxPolls * assessmentRounds
+		} else if source.nextPoll != nil {
+			sensors = append(sensors, index)
+			limit = sensorLimit
 		}
 
 		tap := &captures[index]
@@ -395,7 +402,7 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 		}
 	}
 
-	if sensors {
+	if len(repeat) > 0 {
 		// Keep the ordinary polling scheduler awake for a bounded trial.
 		wait := func(ctx context.Context, _ *Result) error {
 			select {
@@ -452,6 +459,10 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 		}
 	}
 
+	if len(sensors) > 0 {
+		extendSensors(ctx, registry, sensors, results, captures)
+	}
+
 	series := make([]rawSeries, 0, len(captures))
 
 	for index := range captures {
@@ -477,6 +488,143 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 	return series
 }
 
+// Continue both changed and inactive probes. Only consult mutable device
+// state after a completed poll; a timed-out worker can still own the probe.
+func extendSensors(parent context.Context, registry *Registry, sensors []int, results []Result, captures []capture) {
+	ctx, cancel := context.WithTimeout(parent, sensorBudget)
+	defer cancel()
+
+	deadline, _ := ctx.Deadline()
+
+	indices := make([]int, 0, len(sensors))
+	polls := make([]Source, 0, len(sensors))
+
+	for ctx.Err() == nil {
+		indices = indices[:0]
+		polls = polls[:0]
+
+		now := time.Now()
+		wake := deadline
+
+		for _, index := range sensors {
+			result := &results[index]
+			tap := &captures[index]
+
+			if result.Err != nil && !errors.Is(result.Err, ErrInactive) || tap.attempts >= sensorLimit || len(tap.stream) >= sensorLimit {
+				continue
+			}
+
+			next := result.Source.nextPoll()
+			if next.IsZero() || !next.Before(wake) {
+				continue
+			}
+
+			if next.After(now) {
+				wake = next
+
+				continue
+			}
+
+			// One poll per call, even if a different device blocks.
+			source := result.Source
+
+			source.nextPoll = func() time.Time {
+				return time.Time{}
+			}
+
+			indices = append(indices, index)
+			polls = append(polls, source)
+		}
+
+		if len(polls) == 0 {
+			if wake.Equal(deadline) {
+				return
+			}
+
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Until(wake)):
+				continue
+			}
+		}
+
+		round := registry.Collect(ctx, polls)
+		Clear(round)
+
+		for position, index := range indices {
+			round[position].Source = results[index].Source
+			results[index] = round[position]
+			captures[index].record(&results[index])
+		}
+	}
+}
+
+func TestSensorAssessment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		captureWindow := func() []rawSeries {
+			var sources []Source
+
+			intervals := []time.Duration{250 * time.Millisecond, 250 * time.Millisecond, time.Hour, time.Millisecond}
+
+			for index, interval := range intervals {
+				var (
+					next  time.Time
+					count int64
+				)
+
+				source := Source{Name: string(rune('a' + index)), Kind: Observation}
+
+				source.nextPoll = func() time.Time {
+					return next
+				}
+
+				source.observe = func(_ context.Context, result *Result) error {
+					if time.Now().Before(next) {
+						t.Error("early poll")
+					}
+
+					next = time.Now().Add(interval)
+					count++
+
+					result.Method = "sensor change"
+					result.trace(count, nil)
+
+					if index == 0 || count == 1 {
+						return ErrInactive
+					}
+
+					result.sample(count)
+
+					return nil
+				}
+
+				sources = append(sources, source)
+			}
+
+			return assess(t.Context(), sources)
+		}
+
+		first := captureWindow()
+		second := captureWindow()
+
+		row := describe(&second[0], first[0].Values)
+		row.compare(&second[0], &second[1], "peer")
+
+		if row.Samples != 40 || row.Truncated || row.Strongest == nil || row.Strongest.Count != 40 || row.Restart.Correlation == nil || row.IID != nil {
+			t.Fatal(row)
+		}
+
+		if len(second[3].Values) != sensorLimit || second[3].Truncated {
+			t.Fatal("fast sensor escaped the capture limit")
+		}
+
+		if len(second[2].Values) != 1 || second[2].Attempts != 1 {
+			t.Fatal("oversampled slow sensor")
+		}
+	})
+}
+
 func (tap *capture) offerBurst(elapsed time.Duration, total int64, record []byte) {
 	tap.offer(elapsed, total)
 
@@ -491,7 +639,16 @@ func (tap *capture) series(name string, result *Result) rawSeries {
 	trial.Latency = tap.latency
 	trial.ReadTime = time.Duration(tap.readTime.Load())
 	trial.Group = result.Source.Group
-	trial.Evidence = result.Source.Evidence
+	trial.Base = result.Source.Name
+	trial.Kind = result.Source.Kind
+	trial.Assurance = result.Assurance()
+	trial.Candidate = result.Source.PhysicalCandidate()
+	trial.Exclusion = result.Source.ExclusionReason()
+
+	switch result.Source.Evidence {
+	case "unknown", "ambiguous", "ineligible", "E183:related/r32-only", "E293:related/restricted":
+		trial.Evidence = result.Source.Evidence
+	}
 
 	if tap.planned > 0 {
 		trial.Expected = hardwareRounds

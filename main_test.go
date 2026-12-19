@@ -34,7 +34,7 @@ func TestDiagnostics(t *testing.T) {
 		return
 	}
 
-	modes := map[string]string{"--sources": "probe-only", "--verbose": "success"}
+	modes := map[string]string{"--sources": "Probe only:", "--verbose": "Success:"}
 
 	for option, status := range modes {
 		var diagnostics bytes.Buffer
@@ -53,16 +53,16 @@ func TestDiagnostics(t *testing.T) {
 			t.Fatal("redirected diagnostics contain escape sequences")
 		}
 
-		fields := []string{"group=", "provenance=", "assurance=", "entropy=unverified", "fresh_bytes=", "checks=", "rejected=", "conditioning=", "status=" + status}
+		fields := []string{status}
 
 		if option == "--sources" {
-			fields = append(fields, "mode=probe", "conditioning=none", "consumed_bytes=0 output_bytes=0 stdout_bytes=0")
+			fields = append(fields, "Source", "Health", "Assurance", "Physical mode", "CPU, memory and scheduling", "eligible for physical mode")
 		} else {
-			fields = append(fields, "mode=secure", "os_seed_bytes=48", "contributions=", "output_bytes=32 stdout_bytes=44")
+			fields = append(fields, "Secure generation: 32 B, base64", "OS seed: 48 B", "entropy unverified", "Local contributors:", "32 B before encoding, 44 B written to stdout")
 		}
 
-		if strings.Contains(text, "sha3_full_entropy_target") || strings.Contains(text, "minimum_assurance") {
-			t.Errorf("unexpected physical claims: %s", text)
+		if strings.Contains(text, "=") || strings.Contains(text, "Minimum output assurance") {
+			t.Errorf("unexpected metadata: %s", text)
 		}
 
 		for _, field := range fields {
@@ -76,7 +76,7 @@ func TestDiagnostics(t *testing.T) {
 func TestInventoryAndContributions(t *testing.T) {
 	var summary diagnostics
 
-	source := provider.Source{Name: "fixture", Group: "cpu-rng", Kind: provider.Generated, Exclusion: "DRBG output"}
+	source := provider.Source{Name: "rdrand", Group: "cpu-rng", Kind: provider.Generated, Exclusion: "DRBG output"}
 	status := provider.Status{Source: source, FreshBytes: provider.WindowBytes}
 
 	for range 100 {
@@ -87,25 +87,39 @@ func TestInventoryAndContributions(t *testing.T) {
 	summary.report(provider.Status{Source: source, Err: errors.Join(provider.ErrQuarantined, errors.New("private details"))})
 	summary.report(provider.Status{Source: source, Err: provider.ErrQuarantined})
 
-	states := map[string]error{"unavailable": provider.ErrUnavailable, "inactive": provider.ErrInactive, "excluded": generator.ErrExcluded, "failed:read": errors.New("private details")}
+	states := map[string]error{"Unavailable": provider.ErrUnavailable, "Inactive": provider.ErrInactive, "Excluded": generator.ErrExcluded, "Read failed": errors.New("private details")}
 
 	for name, err := range states {
-		summary.report(provider.Status{Source: provider.Source{Name: "test-" + name, Group: "other"}, Err: err})
+		summary.report(provider.Status{Source: provider.Source{Name: strings.Repeat("private", 100) + name + "/temp1_input", Kind: provider.Observation, Group: "telemetry:private"}, Err: err})
 	}
 
 	var output bytes.Buffer
 
-	summary.display(&output, false, false, nil)
+	summary.ConsumedBytes = 204800
+	summary.generation(&output, false, 32, "raw", nil)
 
 	text := output.String()
-	if strings.Count(text, `"fixture"`) != 1 || strings.Count(text, "group=") != 2 || strings.Contains(text, "private details") {
+	if strings.Count(text, "RDRAND") != 1 || strings.Contains(text, "Temperature") || strings.Contains(text, "private") {
 		t.Fatal(text)
 	}
 
-	fields := []string{"failed:health Supplemental", "contributions=100 consumed=204800 collected=204800 rejected=2", "contributor_losses=1", "physical=no", `excluded: "DRBG output"`}
+	compact := strings.Join(strings.Fields(text), " ")
+	if !strings.Contains(compact, "RDRAND 100 204800 Supplemental Health failed") || !strings.Contains(compact, "Local contributors: 1, consumed: 204800 B, contributor losses: 1") {
+		t.Fatal(text)
+	}
+
+	output.Reset()
+	summary.inventory(&output, nil)
+
+	text = output.String()
+	if strings.Contains(text, "private") || strings.Contains(text, "Supplemental") || strings.Count(text, "Sensors and power") != 1 {
+		t.Fatal(text)
+	}
+
+	fields := []string{"Health failed  Rejected", "No - generated output", "Temperature 001", "Temperature 004", "0 of 5 passed"}
 
 	for name := range states {
-		fields = append(fields, name+strings.Repeat(" ", 14-len(name))+"Rejected")
+		fields = append(fields, name+strings.Repeat(" ", 15-len(name))+"Rejected")
 	}
 
 	for _, field := range fields {
@@ -120,8 +134,12 @@ func TestPhysicalSummary(t *testing.T) {
 
 	summary.report(provider.Status{FreshBytes: 2048, Samples: 2048, Err: context.Canceled})
 
-	line := summary.line(true, false, context.Canceled)
-	if !strings.Contains(line, "minimum_assurance=none") || !strings.Contains(line, "collected_bytes=2048 consumed_bytes=0 output_bytes=0") {
+	var output bytes.Buffer
+
+	summary.generation(&output, true, 32, "raw", context.Canceled)
+
+	line := output.String()
+	if !strings.Contains(line, "Minimum output assurance: none") || !strings.Contains(line, "Local contributors: 0, consumed: 0 B") || !strings.Contains(line, "Failed: 0 B") {
 		t.Fatal(line)
 	}
 
@@ -131,13 +149,53 @@ func TestPhysicalSummary(t *testing.T) {
 	summary.ConsumedBytes = 128
 	summary.OutputBytes = 1
 
-	line = summary.line(true, false, context.Canceled)
-	fields := []string{"mode=physical status=failed", "minimum_assurance=Validated contributor_losses=1", `input_entropy_bound=">=384 bits/128 B"`, "sha3_full_entropy_target=320 bits/block", "consumed_bytes=128 output_bytes=1"}
+	output.Reset()
+	summary.generation(&output, true, 32, "raw", context.Canceled)
+
+	line = output.String()
+	fields := []string{"Physical generation: 32 B, raw", "Minimum output assurance: Validated", "contributor losses: 1", "Input bound: >= 384 bits per 128 B", "target: 320 bits", "consumed: 128 B", "Failed: 1 B before encoding"}
 
 	for _, field := range fields {
 		if !strings.Contains(line, field) {
 			t.Fatalf("missing %s: %s", field, line)
 		}
+	}
+}
+
+func TestPhysicalContributor(t *testing.T) {
+	var (
+		summary diagnostics
+		output  bytes.Buffer
+	)
+
+	read := func(context.Context, *provider.Batch) error {
+		return nil
+	}
+
+	source := provider.Source{Name: "rdseed", Group: "cpu-rng", Kind: provider.Physical, Origin: provider.NativeSeed, Read: read}
+	status := provider.Status{Source: source, FreshBytes: provider.WindowBytes}
+
+	summary.report(status)
+	summary.inventory(&output, nil)
+
+	text := strings.Join(strings.Fields(output.String()), " ")
+	if !strings.Contains(text, "RDSEED Passed Qualified Eligible") || !strings.Contains(text, "1 of 1 passed, 1 eligible") {
+		t.Fatal(text)
+	}
+
+	summary.consume(status, provider.InputBytes)
+	summary.ConsumedBytes = provider.InputBytes
+	summary.Minimum = provider.Qualified
+	summary.ContributorLosses = 1
+
+	summary.report(provider.Status{Source: source, Err: provider.ErrUnavailable})
+
+	output.Reset()
+	summary.generation(&output, true, 513, "raw", provider.ErrUnavailable)
+
+	text = strings.Join(strings.Fields(output.String()), " ")
+	if !strings.Contains(text, "RDSEED 1 128 Qualified Unavailable") || !strings.Contains(text, "Input bound: unverified") || !strings.Contains(text, "contributor losses: 1") {
+		t.Fatal(text)
 	}
 }
 

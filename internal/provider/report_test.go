@@ -34,6 +34,8 @@ type assessmentReport struct {
 	Floor         int           `json:"comparison_floor"`
 	HardwareBytes int           `json:"hardware_bytes_per_window"`
 	HardwareBin   time.Duration `json:"hardware_bin_ns"`
+	SensorLimit   int           `json:"sensor_sample_limit"`
+	SensorBudget  time.Duration `json:"sensor_extension_ns"`
 	Trials        []summary     `json:"trials"`
 }
 
@@ -42,6 +44,11 @@ type summary struct {
 	Window      int            `json:"window"`
 	Source      string         `json:"source"`
 	Family      string         `json:"family"`
+	Kind        Kind           `json:"kind"`
+	Assurance   Assurance      `json:"assurance"`
+	Candidate   bool           `json:"physical_candidate"`
+	Eligible    bool           `json:"physical_eligible"`
+	Exclusion   string         `json:"exclusion,omitempty"`
 	Evidence    string         `json:"evidence,omitempty"`
 	Planned     int            `json:"planned"`
 	Samples     int            `json:"samples"`
@@ -126,6 +133,10 @@ func describe(trial *rawSeries, prior []int64) summary {
 
 	row := summary{
 		Family:    publicFamily(trial.Group),
+		Kind:      trial.Kind,
+		Assurance: trial.Assurance,
+		Candidate: trial.Candidate,
+		Exclusion: trial.Exclusion,
 		Samples:   len(values),
 		Planned:   trial.Planned,
 		Truncated: trial.Truncated,
@@ -135,6 +146,16 @@ func describe(trial *rawSeries, prior []int64) summary {
 		Latency:   trial.Latency,
 		ReadTime:  trial.ReadTime,
 		Evidence:  trial.Evidence,
+	}
+
+	incomplete := trial.Planned > 0 && (len(values) != trial.Planned || trial.Attempts != trial.Expected)
+	if trial.Assurance == "" || trial.Rejected > 0 || trial.Truncated || trial.Failure != "" || incomplete || len(values) == 0 {
+		row.Assurance = Rejected
+	}
+
+	row.Eligible = row.Candidate && (row.Assurance == Qualified || row.Assurance == Validated)
+	if row.Candidate && !row.Eligible {
+		row.Exclusion = "incomplete or rejected trial"
 	}
 
 	duration := trial.Latency
@@ -224,20 +245,24 @@ func publicFamily(group string) string {
 	return "other"
 }
 
-func publicName(name string, aliases map[string]string) string {
-	switch name {
-	case "rdseed", "rdrand", "rndr", "rndrrs", "hwrng", "execution-jitter", "l1-target", "l2-target", "llc-target", "large-working-set", "goroutine-wakeup", "channel-handoff", "mutex-contention", "thread-roundtrip", "page-allocation", "page-first-touch", "page-traversal", "storage:cached-read", "process-cycles":
-		return name
+func publicName(trial *rawSeries, aliases *Aliases) string {
+	if trial.Base == "" || trial.Name == trial.Base {
+		return aliases.Name(trial.Name, trial.Group)
 	}
 
-	if alias, ok := aliases[name]; ok {
-		return alias
+	lane := strings.TrimPrefix(trial.Name, trial.Base+"/")
+
+	switch lane {
+	case "phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns", "interval-ns", "poll-ns", "poll-total":
+	case "rx-packets", "tx-packets", "rx-bytes", "tx-bytes", "reads", "writes", "read-ms", "write-ms":
+	case "irq", "softirq", "switches", "forks", "entries", "power", "energy", "kHz", "transitions", "residency-us":
+	case "faults", "major-faults", "involuntary", "cycles", "instructions", "runnable", "interrupt-wakeups", "idle-wakeups", "billed-energy", "serviced-energy":
+	case "page-faults", "interrupts", "dpc-100ns", "irq-100ns", "idle-100ns", "MHz", "idle-state":
+	default:
+		return aliases.Name(trial.Name, "other")
 	}
 
-	alias := fmt.Sprintf("series-%03d", len(aliases)+1)
-	aliases[name] = alias
-
-	return alias
+	return aliases.Name(trial.Base, trial.Group) + "." + lane
 }
 
 // A private, size-limited pipe carries the prefixes needed for restart
@@ -245,7 +270,7 @@ func publicName(name string, aliases map[string]string) string {
 func coldStart(t *testing.T) [][]rawSeries {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second+assessmentWindows*sensorBudget)
 	defer cancel()
 
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRawCollectors$")
@@ -312,7 +337,7 @@ func TestRawCollectors(t *testing.T) {
 	}
 
 	report := assessmentReport{
-		Schema:        "rngx-descriptive-v1",
+		Schema:        "rngx-descriptive-v2",
 		Target:        runtime.GOOS + "/" + runtime.GOARCH,
 		Go:            runtime.Version(),
 		Workload:      "unspecified",
@@ -322,6 +347,8 @@ func TestRawCollectors(t *testing.T) {
 		Floor:         assessmentFloor,
 		HardwareBytes: hardwareRounds * WindowBytes,
 		HardwareBin:   hardwareBin,
+		SensorLimit:   sensorLimit,
+		SensorBudget:  sensorBudget,
 	}
 
 	workload := os.Getenv("RNGX_WORKLOAD")
@@ -329,7 +356,8 @@ func TestRawCollectors(t *testing.T) {
 		report.Workload = workload
 	}
 
-	aliases := make(map[string]string)
+	var aliases Aliases
+
 	previous := make([]map[string][]int64, assessmentWindows)
 
 	for restart := range assessmentStarts {
@@ -337,6 +365,11 @@ func TestRawCollectors(t *testing.T) {
 
 		for window, series := range windows {
 			current := make(map[string][]int64, len(series))
+			names := make([]string, len(series))
+
+			for index := range series {
+				names[index] = publicName(&series[index], &aliases)
+			}
 
 			for index := range series {
 				trial := &series[index]
@@ -344,13 +377,13 @@ func TestRawCollectors(t *testing.T) {
 				row := describe(trial, previous[window][trial.Name])
 				row.Start = restart + 1
 				row.Window = window + 1
-				row.Source = publicName(trial.Name, aliases)
+				row.Source = names[index]
 
 				current[trial.Name] = trial.Values
 
 				for other := range series {
 					if other != index {
-						row.compare(trial, &series[other], publicName(series[other].Name, aliases))
+						row.compare(trial, &series[other], names[other])
 					}
 				}
 
@@ -405,10 +438,11 @@ func TestAssessmentReport(t *testing.T) {
 	}
 
 	row := describe(&trial, trial.Values)
-	aliases := make(map[string]string)
 
-	row.Source = publicName(trial.Name, aliases)
-	row.compare(&trial, &trial, publicName(trial.Name, aliases))
+	var aliases Aliases
+
+	row.Source = publicName(&trial, &aliases)
+	row.compare(&trial, &trial, publicName(&trial, &aliases))
 
 	if row.IID == nil || row.LongestRun != 64 || *row.Prediction < 0.95 || *row.Restart.Match != 1 || row.Rate != float64(trial.Planned) {
 		t.Fatal("missing dependency, restart or read rate measurement")
@@ -442,5 +476,76 @@ func TestAssessmentReport(t *testing.T) {
 	data, err := json.Marshal(report)
 	if err != nil || strings.Contains(string(data), "987654321") || strings.Contains(string(data), "private-machine-id") {
 		t.Fatal("invalid or unsanitized report")
+	}
+}
+
+func TestReportIdentities(t *testing.T) {
+	var aliases Aliases
+
+	check := func(base, lane, group, expected string) {
+		t.Helper()
+
+		source := Source{Name: base, Group: group, Kind: Observation, Evidence: "private-id", Exclusion: "private-id"}
+		result := Result{Source: source, FreshBytes: 32}
+
+		tap := capture{stream: make(chan reading, 1)}
+		tap.offer(time.Second, 987654321)
+		trial := tap.series(base+lane, &result)
+
+		row := describe(&trial, nil)
+		row.Source = publicName(&trial, &aliases)
+
+		if row.Source != expected || row.Kind != Observation || row.Assurance != AssuranceSupplemental || row.Eligible || row.Exclusion != "observation" {
+			t.Fatal(row)
+		}
+
+		encoded, err := json.Marshal(row)
+		if err != nil || strings.Contains(string(encoded), "private-id") || strings.Contains(string(encoded), "987654321") {
+			t.Fatal("leaked device metadata or reading")
+		}
+	}
+
+	check("/sys/private-id/temp3_input", "", "telemetry:private-id", "telemetry.temperature.001")
+	check("/sys/private-id/in1_input", "", "telemetry:private-id", "telemetry.voltage.001")
+	check("/sys/private-id/temp", "", "telemetry:private-id", "telemetry.temperature.002")
+	check("/sys/private-id/energy_uj", "/energy", "telemetry:private-id", "telemetry.energy.001.energy")
+	check("network:private-id", "/rx-packets", "network", "network.001.rx-packets")
+	check("network:private-id2", "/poll-total", "network", "network.002.poll-total")
+	check("network:private-id", "/tx-bytes", "network", "network.001.tx-bytes")
+	check("clock-comparison", "/phase-ns", "clock", "clock.phase-ns")
+	check("clock-comparison", "/private-id", "clock", "other.001")
+	check("/sys/private-id/temp3_input", "", "telemetry:private-id", "telemetry.temperature.001")
+}
+
+func TestReportEligibility(t *testing.T) {
+	read := func(context.Context, *Batch) error {
+		return nil
+	}
+
+	source := Source{Name: "rdseed", Group: "cpu-rng", Kind: Physical, Origin: NativeSeed, Read: read}
+	result := Result{Source: source, FreshBytes: WindowBytes}
+	tap := capture{planned: hardwareRounds * WindowBytes, attempts: hardwareRounds, stream: make(chan reading, hardwareRounds*WindowBytes)}
+
+	for index := range cap(tap.stream) {
+		tap.offer(time.Second, int64(index%256))
+	}
+
+	trial := tap.series(source.Name, &result)
+
+	row := describe(&trial, nil)
+	if !row.Candidate || !row.Eligible || row.Assurance != Qualified || row.Exclusion != "" {
+		t.Fatal(row)
+	}
+
+	trial.Rejected++
+
+	row = describe(&trial, nil)
+	if !row.Candidate || row.Eligible || row.Assurance != Rejected || row.Exclusion == "" {
+		t.Fatal(row)
+	}
+
+	source.Exclusion = "untrusted driver /dev/private-id"
+	if source.ExclusionReason() != "unverified hardware" {
+		t.Fatal("unexpected exclusion")
 	}
 }

@@ -22,16 +22,6 @@ type unbufferedWriter struct {
 	io.Writer
 }
 
-type diagnostics struct {
-	generator.Stats
-	accepted, rejected, collected, hardwareRead uint64
-	stdout                                      countingWriter
-	rows                                        map[string]*sourceRow
-	families                                    map[string][]*sourceRow
-	groups                                      []string
-	losses                                      uint64
-}
-
 type countingWriter struct {
 	output io.Writer
 	bytes  uint64
@@ -48,41 +38,6 @@ func (writer *countingWriter) Write(data []byte) (int, error) {
 	writer.bytes += uint64(written)
 
 	return written, err
-}
-
-func (summary *diagnostics) line(physical, probe bool, err error) string {
-	mode := "secure"
-	status := "success"
-	detail := ""
-
-	switch {
-	case probe:
-		mode = "probe"
-		status = "probe-only"
-		detail = "conditioning=none local_entropy=unverified"
-	case physical:
-		mode = "physical"
-		minimum := summary.Minimum
-		bound := "unverified"
-
-		switch minimum {
-		case "":
-			minimum = "none"
-			bound = "none"
-		case provider.Validated:
-			bound = fmt.Sprintf(">=%d bits/%d B", summary.BoundBits, provider.InputBytes)
-		}
-
-		detail = fmt.Sprintf("conditioning=SHA3-256 minimum_assurance=%s contributor_losses=%d input_entropy_bound=%q sha3_full_entropy_target=%d bits/block", minimum, summary.ContributorLosses, bound, provider.TargetBits)
-	default:
-		detail = fmt.Sprintf("conditioning=%q os_seed_bytes=%d contributor_losses=%d local_entropy=unverified", "SHA3-256 local input + mandatory OS randomness, HMAC_DRBG-SHA-256", summary.OSSeedBytes, summary.losses)
-	}
-
-	if err != nil {
-		status = "failed"
-	}
-
-	return fmt.Sprintf("mode=%s status=%s %s accepted=%d rejected=%d hardware_read_bytes=%d collected_bytes=%d consumed_bytes=%d output_bytes=%d stdout_bytes=%d", mode, status, detail, summary.accepted, summary.rejected, summary.hardwareRead, summary.collected, summary.ConsumedBytes, summary.OutputBytes, summary.stdout.bytes)
 }
 
 func main() {
@@ -152,7 +107,9 @@ func command(output io.Writer) *cli.Command {
 				destination = &summary.stdout
 			}
 
-			writer, err := outputEncoder(destination, command.String("encoding"))
+			encoding := command.String("encoding")
+
+			writer, err := outputEncoder(destination, encoding)
 			if err != nil {
 				return err
 			}
@@ -168,7 +125,7 @@ func command(output io.Writer) *cli.Command {
 					summary.report(results[index].Status)
 				}
 
-				summary.display(os.Stderr, physical, true, ctx.Err())
+				summary.inventory(os.Stderr, ctx.Err())
 
 				return ctx.Err()
 			}
@@ -193,7 +150,7 @@ func command(output io.Writer) *cli.Command {
 			}
 
 			if verbose {
-				summary.display(os.Stderr, physical, false, err)
+				summary.generation(os.Stderr, physical, count, encoding, err)
 			}
 
 			return err

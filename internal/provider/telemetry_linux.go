@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -118,24 +117,6 @@ func directory(path string) []string {
 	slices.Sort(names)
 
 	return names
-}
-
-func sensorFamily(name string) string {
-	switch name {
-	case "temp", "capacity":
-		return name
-	case "energy_uj":
-		return "energy"
-	}
-
-	prefix, suffix, _ := strings.Cut(name, "_")
-
-	switch suffix {
-	case "input", "average", "now", "avg":
-		return strings.TrimRight(prefix, "0123456789")
-	}
-
-	return ""
 }
 
 func appendSensors(sources []Source) []Source {

@@ -31,8 +31,8 @@ Physical candidates are Intel/AMD RDSEEDQ with the feature, vendor, stepping and
 
 The offline [v1 registry](internal/provider/evidence_amd64.go) is a narrow index of related documentation. It requires a unique exact vendor, CPUID signature (including stepping) and trimmed brand match on an eligible RDSEED path. Keys are lookup hints, not certified processor lists. A brand cannot attest die, entropy IP revision, microcode, temperature or voltage. `unknown`, `ambiguous`, `ineligible` and `none` give no evidence credit. A related record also leaves the conditional bound unverified.
 
-- AMD [E183](https://csrc.nist.gov/projects/cryptographic-module-validation-program/entropy-validations/certificate/183) lists 29 bits per 32-bit output. The [public-use document](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/entropy/E183_PublicUse.pdf) (v1.3, table 1 and sections 6-7) specifies successful RDSEED r32. The index covers the Strix1 OPN only. It does not infer a match from a Ryzen or EPYC family name. [AMD-SB-7055](https://www.amd.com/en/resources/product-security/bulletin/amd-sb-7055.html) affects Zen 5 16/32-bit RDSEED; rngx uses only the unaffected 64-bit form. The 32-bit figure cannot be transferred to that interface. Disabled features and the [Cyan Skillfish exception](https://github.com/torvalds/linux/blob/master/arch/x86/kernel/cpu/amd.c) remain excluded.
-- Intel [E293](https://csrc.nist.gov/projects/cryptographic-module-validation-program/entropy-validations/certificate/293) has vendor-restricted reuse. The [public-use document](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/entropy/E293_PublicUse.pdf) (783023 rev 0.3.8, tables 1-1 and 3-1, sections 6-7) describes full entropy at the 128-bit conditioner output and an NRBG FIFO serving RDSEED, including r64. The index covers the tested Xeon Platinum 8480C only. A successful read does not establish a bound for successive 128-byte inputs conditional on other observations. [SRBDS](https://docs.kernel.org/admin-guide/hw-vuln/special-register-buffer-data-sampling.html) concerns specific older processors; a generic Intel vendor match cannot establish mitigation status.
+- AMD [E183](https://csrc.nist.gov/projects/cryptographic-module-validation-program/entropy-validations/certificate/183) lists 29 bits per 32-bit output. The [public-use document](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/entropy/E183_PublicUse.pdf) (v1.3, table 1 and sections 6-7) specifies successful RDSEED r32. Strix1 ordering part number `100-000001569` identifies the [HX PRO 370](https://www.amd.com/en/products/processors/laptop/ryzen-pro/ai-300-series/amd-ryzen-ai-9-hx-pro-370.html). The registry matches the [observed processor identity](https://github.com/vllm-project/vllm/issues/28460) `AuthenticAMD`, `0x00b20f40`, `AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M`. The part number and non-PRO brand are not matches. [AMD-SB-7055](https://www.amd.com/en/resources/product-security/bulletin/amd-sb-7055.html) affects Zen 5 16/32-bit RDSEED; rngx uses only the unaffected 64-bit form. The 32-bit figure cannot be transferred to that interface. Disabled features and the [Cyan Skillfish exception](https://github.com/torvalds/linux/blob/master/arch/x86/kernel/cpu/amd.c) remain excluded.
+- Intel [E293](https://csrc.nist.gov/projects/cryptographic-module-validation-program/entropy-validations/certificate/293) has vendor-restricted reuse. The [public-use document](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/entropy/E293_PublicUse.pdf) (783023 rev 0.3.8, tables 1-1 and 3-1, sections 6-7) describes full entropy at the 128-bit conditioner output and an NRBG FIFO serving RDSEED, including r64. For the tested Xeon Platinum 8480C the registry matches the [observed processor identity](https://github.com/pytorch/pytorch/issues/163062) `GenuineIntel`, `0x000806f8`, `Intel(R) Xeon(R) Platinum 8480C`. A successful read does not establish a bound for successive 128-byte inputs conditional on other observations. [SRBDS](https://docs.kernel.org/admin-guide/hw-vuln/special-register-buffer-data-sampling.html) concerns specific older processors; a generic Intel vendor match cannot establish mitigation status.
 
 ## Window and diagnostic semantics
 
@@ -40,32 +40,33 @@ Every hardware acquisition stages 2,048 bytes per source before use. Checks cove
 
 In physical mode each SHA3-256 digest uses a separate 128-byte slice from each selected source with domain separation and length-prefixed source metadata. A window supplies up to 16 digests (512 output bytes). The final digest can be truncated. There is no expansion or reuse across requests. Owned staging buffers are cleared on consumption, rejection, cancellation and early exit, including unused suffixes. A blocked reader owns its private buffer until it returns. Clearing Go buffers cannot guarantee erasure of compiler, OS or device copies.
 
-`--sources` probes and discards inputs without generating output. Its probe-only summary describes inventory. `--verbose` reports selection, exclusions, acquisition results and final generation status on stderr. Secure mode reports OS seed bytes separately. Physical mode reports the minimum assurance across blocks written (`none` before the first byte), losses of previously selected contributors and the weakest established input bound across those blocks, separately from the 320-bit target. Qualified input has an unverified bound. Neither mode logs sample values, seeds or generator state.
-
-Counts refer to acquisitions or selection decisions, not unique devices. `hardware_read_bytes` counts reported complete hardware batches, including discarded reads. `collected_bytes` counts complete local records that passed collection checks, including unselected candidates and unused tails. `consumed_bytes` counts only local bytes fed to SHA3-256, including work before a failed write. `output_bytes` counts random bytes accepted by the output writer before encoding; `stdout_bytes` counts actual writes after encoding, including any final padding.
+`--sources` probes and discards inputs. Health and assurance describe this probe. `Inactive` means insufficient activity; `Unavailable` means missing or inaccessible. `Eligible` applies to one source; physical generation also enforces dependency groups. Supplemental sources can contribute in secure mode.
 
 Example `rngx --sources` excerpt (stderr, no stdout):
 
 ```text
-  SOURCE                 LAST HEALTH   ASSURANCE    ELIGIBILITY / DETAILS
-group="cpu-rng" provenance="mixed"
-  "rdseed"               passed        Qualified    physical=yes evidence=unknown
-  "rdrand"               passed        Supplemental physical=no  evidence=none excluded: "DRBG output"
-group="storage" provenance="local observation"
-  "storage:cached-read"  passed        Supplemental physical=no
-  "storage:sda"          inactive      Rejected     physical=no
+  Source                   Health         Assurance     Physical mode
+Hardware and device generators
+  RDSEED                   Passed         Qualified     Eligible
+  RDRAND                   Passed         Supplemental  No - generated output
 ```
 
-`unavailable` means missing or inaccessible, `inactive` means insufficient activity and `failed:read` or `failed:health` means a read or health check failed. `physical=yes` is individual eligibility at the last successful probe; selection also enforces dependency groups. A supplemental input can contribute in secure mode even when excluded from physical mode. Physical generation skips excluded paths; `duplicate` indicates a shared group was already selected.
+`--verbose` lists only local sources that contributed. `Assurance` describes the input when used; `Last check` may show a later failure. Secure mode reports OS seed bytes separately. Physical mode reports the minimum assurance across blocks written (`none` before the first byte) and the weakest established input bound across those blocks. Qualified input has an unverified bound.
 
-Example `rngx --physical --verbose -n 513` excerpt with one contributor:
+Example `rngx --physical --verbose -n 513` with one contributor (stderr):
 
 ```text
-  "rdseed"               passed        Qualified    physical=yes contributions=17 consumed=2176 collected=4096 rejected=0 evidence=unknown
-mode=physical status=success conditioning=SHA3-256 minimum_assurance=Qualified contributor_losses=0 input_entropy_bound="unverified" sha3_full_entropy_target=320 bits/block ... consumed_bytes=2176 output_bytes=513 stdout_bytes=513
+Physical generation: 513 B, raw (SHA3-256)
+Minimum output assurance: Qualified. Input bound: unverified (target: 320 bits).
+
+  Local contributor         Inputs Consumed (B)  Assurance     Last check
+  RDSEED                        17         2176  Qualified     Passed
+
+Local contributors: 1, consumed: 2176 B, contributor losses: 0
+Success: 513 B before encoding, 513 B written to stdout.
 ```
 
-Each source has one row per request. A contribution is one input to conditioning: a slice per physical digest or a local record per secure seed/reseed. The last health state can show a failure even when earlier contributions succeeded. Secure losses count transitions from contributing to rejected; a source can return at a later reseed. Check final status and `stdout_bytes` before using output, especially after an interrupted write.
+Each input is one slice per physical digest or one local record per secure seed/reseed. Consumed bytes count only local data fed to SHA3-256, including work before a failed write. Losses count contributors that drop out; in secure mode a source can return at a later reseed. Check the exit status and bytes written to stdout (including encoding and padding) before using output.
 
 ### False-positive budget
 
@@ -98,13 +99,17 @@ workload=idle
 RNGX_WORKLOAD="$workload" RNGX_REPORT="$PWD/cachyos-$workload.json" go test -count=1 -run '^TestRawCollectors$' ./internal/provider
 ```
 
-Use absolute report paths because Go runs tests in the package directory. The test-only `rngx-descriptive-v1` JSON contains summaries, not raw samples, brand strings, device paths or host labels. Non-allowlisted names receive report-local aliases; compare those by family rather than assuming matching numbers across files. The harness runs five fresh processes (not power cycles), three windows per process, with a 25 s child deadline and 32 MiB transport cap per start. Each hardware trial plans four 2,048-byte acquisitions. Adaptive observations have bounded buffers and activity bursts get up to six rounds.
+Use absolute report paths because Go runs tests in the package directory. The test-only `rngx-descriptive-v2` JSON contains summaries without raw samples, brand strings, device paths or host labels. Each trial identifies the `family`, `source` and `kind`. Names preserve measurement and lane, for example `telemetry.temperature.001`, `network.001.rx-packets` and `clock.phase-ns`. Lanes of one device share a number within the report. Compare by measurement and lane across files; numbers can change with discovery order.
+
+`physical_candidate` describes the source before collection. `assurance` and `physical_eligible` describe the whole trial, before dependency-group selection. A rejected, empty, incomplete or truncated trial cannot qualify. `exclusion` gives a sanitized reason when ineligible; `reasons` counts acquisition failures. An inactive sensor can still supply observations for analysis.
+
+The harness runs five fresh processes (not power cycles), three windows per process, with a 55 s child deadline and 32 MiB transport cap per start. Each hardware trial plans four 2,048-byte acquisitions. Activity bursts get up to six rounds. Ordinary telemetry probes continue after the initial collection for up to 10 s per window (`sensor_extension_ns`), capped at 64 actual observations per sensor including the initial collection (`sensor_sample_limit`). The assessment respects each sensor's update interval and backoff, even after a change. Slow sensors can still lack coverage. Production retains its 16-poll limit.
 
 Compare idle and loaded within each machine first:
 
 1. Group `trials` by `source`. Count complete windows out of 15, compare `samples` with `planned` (zero means adaptive), `truncated`, `rejected` / `attempts` and `reasons`. Compare median and range of `collection_ns` (cumulative acquisition time) and `symbols_per_second`. Hardware rates use `hardware_read_ns`, excluding test pacing; they measure byte reads, not generator throughput.
 2. Compare longest equal runs, peak match over lags up to 64, lag-1 correlation and `online_transition_hit_rate` (predict each symbol from the last successor of its predecessor, unseen contexts miss). `previous_start` compares same-window prefixes by position. These descriptive indicators can reveal repetition even with similar marginal frequencies.
-3. Check `comparable` / `peers`, `strongest` by absolute Pearson correlation and all `hardware_pairs`, including shared groups. Hardware reads target shared 2 ms slots. Correlation uses means in occupied bins at actual completion times, never interpolated bytes. Require at least 32 overlapping bins and variation; `null` with a reason is not zero correlation. Consider missing coverage, common scheduling and multiple comparisons before interpreting peaks.
+3. Check `comparable` / `peers`, `strongest` by absolute Pearson correlation and all `hardware_pairs`, including shared groups. Comparisons use means in occupied bins at actual completion times: 2 ms for pairs involving hardware, otherwise 1 ms for sensor pairs and 10 us for other pairs. Correlation requires variation and at least 32 overlapping bins (32 paired observations for restarts). Missing points are never interpolated. `null` with a reason is not zero correlation. Consider missing coverage, common scheduling and multiple comparisons before interpreting peaks.
 
 `marginal_bits` describes observed maximum frequency. `iid_only_lower99` uses a one-sided Hoeffding margin only for complete predetermined trials with no rejection or truncation. It assumes IID, which the harness cannot establish. Neither these observations nor restart comparisons establish a conditional entropy bound, measure rare failure rates or affect production selection.
 

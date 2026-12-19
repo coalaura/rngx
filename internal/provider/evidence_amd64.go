@@ -11,6 +11,7 @@ type seedRecord struct {
 	vendor      string
 	signature   uint32
 	brand       string
+	opn         string // Documentation only; never a CPUID lookup key.
 	design      string
 	conditions  string
 	acquisition string
@@ -25,7 +26,8 @@ var seedRecords = [...]seedRecord{
 	{
 		vendor:      "AuthenticAMD",
 		signature:   0x00b20f40,
-		brand:       "100-000001569",
+		brand:       "AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M",
+		opn:         "100-000001569",
 		design:      "Strix1 TRNG 2.0-55cc84d4 (PUD 1.3, table 1)",
 		conditions:  "0..100 C, -0.3..1.3 V relative to VSS",
 		acquisition: "RDSEED r32, CF=1",
