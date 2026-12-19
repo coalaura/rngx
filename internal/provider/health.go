@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	startupBatches = 8
-	freshBatches   = 2
+	proportionBytes = 512
+	longWindows     = 4
+	WindowBytes     = longWindows * proportionBytes
 
 	// Per source: budget < 1e-6 over 4 TiB of IID bytes (about 1 TiB
 	// physical output). TestHealthBudget includes all windows and lanes.
@@ -32,7 +33,6 @@ const (
 type history struct {
 	mu                sync.Mutex
 	failure           error
-	ready             bool
 	tests             healthTests
 	timing            timingHistory
 	oneBits, zeroBits uint64
@@ -141,14 +141,26 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 		return ErrUnavailable
 	}
 
-	count := freshBatches
+	result.Method = "hardware bytes"
+	result.Data = make([]byte, WindowBytes)
 
-	if !state.ready {
-		count = startupBatches
+	// An interrupted window stays in the continuous tests. Finish it into
+	// scratch space, discard even its healthy suffix, then start aligned.
+	partial := state.windows*proportionBytes + state.tests.size
+	if partial != 0 {
+		err := state.readWindow(ctx, result, result.Data[:WindowBytes-partial])
+		clear(result.Data)
+
+		if err != nil {
+			return err
+		}
 	}
 
-	result.Method = "hardware bytes"
-	result.Data = make([]byte, count*len(Batch{}))
+	return state.readWindow(ctx, result, result.Data)
+}
+
+func (state *history) readWindow(ctx context.Context, result *Result, data []byte) error {
+	completed := 0
 
 	// Keep the entire old window searchable until the last batch, even
 	// when inserting the first block would evict the only match. Retain
@@ -158,25 +170,26 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 			return
 		}
 
-		for offset := 0; offset < result.Samples; offset += 16 {
-			state.recent.rememberBlock(result.Data[offset : offset+16])
+		for offset := 0; offset < completed; offset += 16 {
+			state.recent.rememberBlock(data[offset : offset+16])
 		}
 	}()
 
-	for offset := 0; offset < len(result.Data); offset += len(Batch{}) {
+	for offset := 0; offset < len(data); offset += len(Batch{}) {
 		err := ctx.Err()
 		if err != nil {
 			return err
 		}
 
-		batch := (*Batch)(result.Data[offset:])
+		batch := (*Batch)(data[offset:])
 
-		err = source.Read(ctx, batch)
+		err = result.Source.Read(ctx, batch)
 		if err != nil {
 			return err
 		}
 
 		result.Samples += len(batch)
+		completed += len(batch)
 
 		err = state.check(batch)
 		if err != nil {
@@ -184,19 +197,19 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 		}
 
 		// Probe all 16 alignments, including starts straddling batches.
-		if state.recent.matches(result.Data[max(0, offset-15):result.Samples]) {
+		start := max(0, offset-15)
+		if state.recent.matches(data[start:completed]) {
 			return state.fail(errors.New("replayed hardware sequence"))
 		}
-	}
 
-	// Also catch periods not aligned to words or batch boundaries.
-	for offset := 0; offset+32 <= len(result.Data); offset += 16 {
-		if bytes.Contains(result.Data[offset+1:], result.Data[offset:offset+16]) {
-			return state.fail(errors.New("periodic hardware data"))
+		// Check within this acquisition too, before inserting any blocks
+		// into the history. Include matches crossing a batch boundary.
+		for prior := 0; prior+16 < completed; prior += 16 {
+			if bytes.Contains(data[max(start, prior+1):completed], data[prior:prior+16]) {
+				return state.fail(errors.New("periodic hardware data"))
+			}
 		}
 	}
-
-	state.ready = true
 
 	return ctx.Err()
 }
@@ -228,7 +241,7 @@ func (tests *healthTests) accept(symbol uint64, repetition, proportion int) bool
 		tests.matches++
 	}
 
-	tests.size = (tests.size + 1) % 512
+	tests.size = (tests.size + 1) % proportionBytes
 
 	return tests.run < repetition && tests.matches < proportion
 }
@@ -296,7 +309,7 @@ func (state *history) check(batch *Batch) error {
 		state.longOnes += state.windowOnes
 		state.windows++
 
-		if state.windows == 4 {
+		if state.windows == longWindows {
 			if state.longOnes < 8192-longDeviation || state.longOnes > 8192+longDeviation {
 				return errors.New("long-term hardware bit bias")
 			}

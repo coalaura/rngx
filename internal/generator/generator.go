@@ -29,7 +29,7 @@ type Generator struct {
 }
 
 var (
-	ErrNoPhysical = errors.New("no healthy physical source available")
+	ErrNoPhysical = errors.New("no qualified physical source available")
 	osRead        = make(chan struct{}, 1)
 )
 
@@ -41,18 +41,35 @@ func (generator Generator) Secure(ctx context.Context, output io.Writer, count i
 	return generator.expand(ctx, output, count, rand.Reader)
 }
 
-// Physical consumes fresh batches for each digest. Drop failed sources for
-// the rest of the request, including any with a stalled read still in flight.
+// Physical drops failed sources for the rest of the request. An accepted
+// window belongs to this request only; never cache leftovers for later.
 func (generator Generator) Physical(ctx context.Context, output io.Writer, count int64) error {
+	if count <= 0 {
+		return nil
+	}
+
 	sources := make([]provider.Source, 0, len(generator.Sources))
 
 	var reasons []string
 
 	for _, source := range generator.Sources {
-		if source.Exclusion != "" {
-			reasons = append(reasons, source.Name+": "+source.Exclusion)
-		} else if source.Kind == provider.Physical {
+		if source.PhysicalCandidate() {
 			sources = append(sources, source)
+
+			continue
+		}
+
+		if source.Kind != provider.Observation {
+			reason := source.Exclusion
+			if reason == "" {
+				reason = "unqualified physical provenance"
+			}
+
+			reasons = append(reasons, source.Name+": "+reason)
+
+			if generator.Report != nil {
+				generator.Report(provider.Status{Source: source, Err: errors.New(reason)})
+			}
 		}
 	}
 
@@ -61,49 +78,43 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 	}
 
 	groups := make(map[string]bool, len(sources))
-	first := true
-
-	var block [32]byte
 
 	for count > 0 {
 		results := generator.registry.Collect(ctx, sources)
-
+		clear(groups)
 		sources = sources[:0]
 
 		for index := range results {
 			result := &results[index]
-			if generator.Report != nil && (first || result.Err != nil) {
-				generator.Report(result.Status)
-			}
+			assurance := result.Assurance()
 
-			if result.Err != nil {
-				reasons = append(reasons, result.Source.Name+": "+result.Err.Error())
-			} else {
-				if groups[result.Source.Group] {
-					clear(result.Data)
-					result.Data = nil
-
-					continue
-				}
-
+			switch {
+			case result.Err != nil:
+			case assurance != provider.Validated && assurance != provider.Qualified, len(result.Data) != provider.WindowBytes:
+				result.Err = errors.New("incomplete or unqualified window")
+			case groups[result.Source.Group]:
+				result.Err = errors.New("dependency group already selected")
+			default:
 				groups[result.Source.Group] = true
 				sources = append(sources, result.Source)
 			}
-		}
 
-		condition(block[:], "physical", results)
-		clear(groups)
-		first = false
+			if result.Err != nil {
+				clear(result.Data)
+				result.Data = nil
+				reasons = append(reasons, result.Source.Name+": "+result.Err.Error())
+			}
 
-		err := ctx.Err()
-		if err != nil {
-			clear(block[:])
-
-			return err
+			if generator.Report != nil {
+				generator.Report(result.Status)
+			}
 		}
 
 		if len(sources) == 0 {
-			clear(block[:])
+			err := ctx.Err()
+			if err != nil {
+				return err
+			}
 
 			if len(reasons) > 0 {
 				return fmt.Errorf("%w: %s", ErrNoPhysical, strings.Join(reasons, "; "))
@@ -112,9 +123,34 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 			return ErrNoPhysical
 		}
 
+		length := min(count, provider.WindowBytes/provider.InputBytes*32)
+
+		err := writeWindow(ctx, output, length, results)
+		if err != nil {
+			return err
+		}
+
+		count -= length
+	}
+
+	return nil
+}
+
+func writeWindow(ctx context.Context, output io.Writer, count int64, results []provider.Result) error {
+	defer provider.Clear(results)
+
+	var block [32]byte
+
+	for count > 0 {
+		condition(block[:], "physical", results, provider.InputBytes)
+
 		length := min(count, int64(len(block)))
 
-		err = write(output, block[:length])
+		err := ctx.Err()
+		if err == nil {
+			err = write(output, block[:length])
+		}
+
 		clear(block[:])
 
 		if err != nil {
@@ -139,7 +175,7 @@ func (generator Generator) seed(ctx context.Context, state *drbg, random io.Read
 	}
 
 	results := generator.registry.Collect(ctx, generator.Sources)
-	condition(material[seedSize:], domain, results)
+	condition(material[seedSize:], domain, results, 0)
 
 	if generator.Report != nil {
 		for index := range results {
@@ -258,9 +294,10 @@ func readSeed(ctx context.Context, random io.Reader, output []byte) error {
 	}
 }
 
-// Consume each complete record. Each field is prefixed by its byte length;
+// Consume one fresh slice per source, or the whole record for seeding.
+// Each field is prefixed by its byte length;
 // a group identifies possible dependencies, never additive entropy credit.
-func condition(output []byte, domain string, results []provider.Result) {
+func condition(output []byte, domain string, results []provider.Result, take int) {
 	digest := sha3.New256()
 	defer digest.Reset()
 
@@ -286,10 +323,18 @@ func condition(output []byte, domain string, results []provider.Result) {
 		field([]byte(result.Source.Group))
 		field([]byte(result.Source.Kind))
 		field([]byte(result.Method))
-		field(result.Data)
+
+		data := result.Data
+
+		if take > 0 {
+			data = data[:take]
+		}
+
+		field(data)
+		clear(data)
+		result.Data = result.Data[len(data):]
 	}
 
-	provider.Clear(results)
 	digest.Sum(output[:0])
 }
 

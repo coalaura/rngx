@@ -189,8 +189,6 @@ func TestReplayAlignments(t *testing.T) {
 	}
 
 	// The only match straddles the two incoming batches.
-	state.ready = true
-
 	position := 0
 	data := make([]byte, 128)
 
@@ -313,6 +311,53 @@ func TestHardwareFaults(t *testing.T) {
 	}
 }
 
+func TestInterruptedWindowRecovery(t *testing.T) {
+	var (
+		registry Registry
+		calls    byte
+		staged   []*Batch
+	)
+
+	read := func(_ context.Context, batch *Batch) error {
+		calls++
+		*batch = sha512.Sum512([]byte{calls})
+		staged = append(staged, batch)
+
+		if calls == 14 {
+			return ErrUnavailable
+		}
+
+		return nil
+	}
+
+	sources := []Source{{Name: "interrupted", Kind: Physical, Read: read}}
+	failed := registry.Collect(t.Context(), sources)[0]
+
+	if failed.Assurance() != Rejected || failed.Data != nil || calls != 14 {
+		t.Fatalf("interrupted read: %v", failed.Err)
+	}
+
+	for _, batch := range staged {
+		if *batch != (Batch{}) {
+			t.Fatal("retained partial input")
+		}
+	}
+
+	results := registry.Collect(t.Context(), sources)
+	defer Clear(results)
+
+	result := results[0]
+	if result.Err != nil || calls != 65 || result.FreshBytes != WindowBytes || result.Samples != 51*64 {
+		t.Fatalf("realignment: %v after %d calls", result.Err, calls)
+	}
+
+	for index := range 32 {
+		if Batch(result.Data[index*64:]) != sha512.Sum512([]byte{byte(index + 34)}) {
+			t.Fatal("included discarded tail or skipped fresh data")
+		}
+	}
+}
+
 func TestUnavailableRecovers(t *testing.T) {
 	var calls byte
 
@@ -336,7 +381,7 @@ func TestUnavailableRecovers(t *testing.T) {
 		t.Fatal(result.Err)
 	}
 
-	sizes := []int{512, 128}
+	sizes := []int{WindowBytes, WindowBytes}
 
 	for _, size := range sizes {
 		result = registry.Collect(t.Context(), sources)[0]

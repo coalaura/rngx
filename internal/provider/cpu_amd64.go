@@ -53,15 +53,17 @@ func appendCPU(sources []Source) []Source {
 	supported := extended&(1<<18) != 0 && cpu.X86.HasRDSEED
 	reason := seedExclusion(host, intel || amd, supported, broken)
 	kind := Physical
+	origin := NativeSeed
 
 	if reason != "" {
 		kind = Supplemental
+		origin = "unverified RDSEEDQ"
 	}
 
 	random := features&(1<<30) != 0 && cpu.X86.HasRDRAND
 
 	return append(sources,
-		Source{Name: "rdseed", Group: group, Kind: kind, Exclusion: reason, Read: instruction(supported && !broken, rdseed)},
+		Source{Name: "rdseed", Group: group, Kind: kind, Origin: origin, Exclusion: reason, Read: instruction(supported && !broken, rdseed)},
 		Source{Name: "rdrand", Group: group, Kind: Generated, Exclusion: "DRBG output", Read: instruction(random, rdrand)},
 	)
 }

@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,11 +22,13 @@ const assessmentFloor = 32
 const assessmentRounds = 6
 
 type rawSeries struct {
-	Name    string
-	Method  string
-	Failure string
-	Times   []time.Duration
-	Values  []int64
+	Name     string
+	Method   string
+	Failure  string
+	Attempts int
+	Rejected int
+	Times    []time.Duration
+	Values   []int64
 }
 
 type reading struct {
@@ -34,6 +37,8 @@ type reading struct {
 }
 
 type capture struct {
+	attempts  int
+	rejected  int
 	stream    chan reading
 	lanes     []capture
 	truncated atomic.Bool
@@ -46,6 +51,18 @@ type pairedStats struct {
 	varianceLeft  float64
 	varianceRight float64
 	covariance    float64
+}
+
+func (tap *capture) record(result *Result) {
+	tap.attempts++
+
+	if result.Err != nil {
+		tap.rejected++
+	}
+
+	for index := range tap.lanes {
+		tap.lanes[index].record(result)
+	}
 }
 
 func (tap *capture) offer(elapsed time.Duration, value int64) {
@@ -88,6 +105,19 @@ func empiricalMinEntropy(values []int64) float64 {
 	}
 
 	return math.Log2(float64(len(values)) / float64(mode))
+}
+
+// For fixed-size IID trials only: apply one-sided Hoeffding to the true
+// modal symbol, whose observed frequency cannot exceed the sample mode.
+// Neither independence nor fixed stopping is guaranteed in these captures.
+func iidMarginalEstimate(entropy float64, count int) float64 {
+	if count < assessmentFloor {
+		return math.NaN()
+	}
+
+	margin := math.Sqrt(math.Log(100) / (2 * float64(count)))
+
+	return -math.Log2(min(1, math.Exp2(-entropy)+margin))
 }
 
 // Pearson correlation of the common prefix. Constant series give NaN.
@@ -140,6 +170,11 @@ func TestAssessment(t *testing.T) {
 		t.Fatal("incorrect modal probability")
 	}
 
+	estimate := iidMarginalEstimate(1, 200)
+	if estimate <= 0 || estimate >= 1 || iidMarginalEstimate(0, 200) != 0 || !math.IsNaN(iidMarginalEstimate(1, 2)) {
+		t.Fatal("incorrect marginal adjustment")
+	}
+
 	auto := correlation(repeated, repeated[1:])
 	cross := correlation(repeated, scaled)
 
@@ -168,6 +203,8 @@ func TestRawCollectors(t *testing.T) {
 
 		return
 	}
+
+	t.Logf("machine=%q workload=%q target=%s/%s procs=%d; descriptive only, IID unverified", os.Getenv("RNGX_MACHINE"), os.Getenv("RNGX_WORKLOAD"), runtime.GOOS, runtime.GOARCH, runtime.GOMAXPROCS(0))
 
 	previous := make(map[string][]int64)
 
@@ -200,6 +237,7 @@ func TestRawCollectors(t *testing.T) {
 
 			values := trial.Values
 			current[trial.Name] = values
+			t.Logf("start=%d %s rejected=%d/%d", restart, trial.Name, trial.Rejected, trial.Attempts)
 
 			if len(values) < assessmentFloor {
 				trial.Failure = "insufficient samples " + trial.Failure
@@ -211,10 +249,19 @@ func TestRawCollectors(t *testing.T) {
 				continue
 			}
 
+			var stats pairedStats
+
+			for _, value := range values {
+				stats.add(float64(value), 0)
+			}
+
 			period, peak := strongestPeriod(values)
+			deviation := math.Sqrt(stats.varianceLeft / float64(len(values)-1))
+			entropy := empiricalMinEntropy(values)
+			adjusted := iidMarginalEstimate(entropy, len(values))
 			auto := correlation(values, values[1:])
 
-			t.Logf("start=%d %s %s n=%d marginal-log2(1/pmax)=%.3f lag1=%.3f peak-match=%.3f@%d %s", restart, trial.Name, trial.Method, len(values), empiricalMinEntropy(values), auto, peak, period, trial.Failure)
+			t.Logf("start=%d %s %s n=%d sd=%.3g marginal-log2(1/pmax)=%.3f iid-only-lower99=%.3f lag1=%.3f peak-match=%.3f@%d %s", restart, trial.Name, trial.Method, len(values), deviation, entropy, adjusted, auto, peak, period, trial.Failure)
 
 			prior := previous[trial.Name]
 			if min(len(prior), len(values)) >= assessmentFloor {
@@ -252,6 +299,10 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 
 	for index, source := range sources {
 		limit := jitterSamples
+
+		if source.Kind != Observation {
+			limit = WindowBytes
+		}
 
 		if source.nextPoll != nil {
 			sensors = true
@@ -339,6 +390,10 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 	results := registry.Collect(ctx, sources)
 	Clear(results)
 
+	for index := range captures {
+		captures[index].record(&results[index])
+	}
+
 	// Repeat only short polled series. Keep one monotonic origin, one
 	// health registry and the same baselines across all rounds.
 	if len(repeat) != 0 {
@@ -359,6 +414,7 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 			Clear(round)
 
 			for position, index := range repeat {
+				captures[index].record(&round[position])
 				results[index] = round[position]
 			}
 		}
@@ -398,7 +454,7 @@ func (tap *capture) offerBurst(elapsed time.Duration, total int64, record []byte
 }
 
 func (tap *capture) series(name string, result *Result) rawSeries {
-	trial := rawSeries{Name: name, Method: result.Method}
+	trial := rawSeries{Name: name, Method: result.Method, Attempts: tap.attempts, Rejected: tap.rejected}
 
 	if result.Err != nil {
 		trial.Failure = result.Err.Error()

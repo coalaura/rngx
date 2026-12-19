@@ -22,10 +22,80 @@ type unbufferedWriter struct {
 	io.Writer
 }
 
+type diagnostics struct {
+	accepted, rejected, physical uint64
+	fresh                        uint64
+}
+
 var log = minimal.New(minimal.ToStdErr())
 
 func (unbufferedWriter) Close() error {
 	return nil
+}
+
+func (summary *diagnostics) report(status provider.Status) {
+	source := status.Source
+	assurance := status.Assurance()
+	checks := "incomplete"
+
+	if status.FreshBytes > 0 {
+		checks = "activity,series-replay"
+
+		if source.Kind != provider.Observation {
+			checks = "repetition,proportion,words,lanes,bias(64/512/2048),periodicity,replay"
+		}
+	}
+
+	bound := "unverified"
+
+	bits := status.EntropyBits()
+	if bits > 0 {
+		bound = fmt.Sprintf(">=%d bits/%d B", bits, provider.InputBytes)
+	}
+
+	detail := fmt.Sprintf("%q [%s, group=%q, provenance=%q, assurance=%s, entropy=%s]", source.Name, source.Kind, source.Group, source.Provenance(), assurance, bound)
+	detail += fmt.Sprintf(" method=%q samples=%d fresh_bytes=%d checks=%s duration=%s", status.Method, status.Samples, status.FreshBytes, checks, status.Duration)
+
+	if source.Exclusion != "" {
+		detail += fmt.Sprintf(" physical_exclusion=%q", source.Exclusion)
+	}
+
+	if assurance == provider.Rejected {
+		summary.rejected++
+		log.Warnf("%s: rejected: %v\n", detail, status.Err)
+
+		return
+	}
+
+	summary.accepted++
+	summary.fresh += uint64(status.FreshBytes)
+
+	if assurance == provider.Validated || assurance == provider.Qualified {
+		summary.physical++
+	}
+
+	log.Infof("%s: passed\n", detail)
+}
+
+func (summary *diagnostics) finish(physical, probe bool, err error) {
+	mode := "secure"
+	method := "SHA3-256 local input + mandatory OS randomness (48 B/seed), HMAC_DRBG-SHA-256"
+	status := "success"
+
+	if physical {
+		mode = "physical"
+		method = fmt.Sprintf("SHA3-256, %d fresh B/source/block, no expansion", provider.InputBytes)
+	}
+
+	if probe {
+		status = "probe-only"
+	}
+
+	if err != nil {
+		status = "failed"
+	}
+
+	log.Infof("mode=%s status=%s conditioning=%q accepted=%d rejected=%d physical_windows=%d accepted_fresh_bytes=%d entropy=unverified sha3_full_entropy_target=%d bits/block\n", mode, status, method, summary.accepted, summary.rejected, summary.physical, summary.fresh, provider.TargetBits)
 }
 
 func main() {
@@ -63,7 +133,7 @@ func command(output io.Writer) *cli.Command {
 			},
 			&cli.BoolFlag{
 				Name:  "physical",
-				Usage: "require fresh SHA3-256 conditioned RDSEED or /dev/hwrng batches without expansion",
+				Usage: "require qualified physical hardware and complete 2 KiB windows; SHA3-256 without expansion",
 			},
 			&cli.BoolFlag{
 				Name:  "sources",
@@ -91,36 +161,46 @@ func command(output io.Writer) *cli.Command {
 			}
 
 			sources := provider.DiscoverContext(ctx)
+			physical := command.Bool("physical")
+			verbose := command.Bool("verbose")
+
+			var summary diagnostics
 
 			if command.Bool("sources") {
 				results := provider.Collect(ctx, sources)
 				provider.Clear(results)
 
 				for index := range results {
-					report(results[index].Status)
+					summary.report(results[index].Status)
 				}
+
+				summary.finish(physical, true, ctx.Err())
 
 				return ctx.Err()
 			}
 
 			stream := generator.Generator{Sources: sources}
 
-			if command.Bool("verbose") {
-				stream.Report = report
+			if verbose {
+				stream.Report = summary.report
 			}
 
 			generate := stream.Secure
 
-			if command.Bool("physical") {
+			if physical {
 				generate = stream.Physical
 			}
 
 			err = generate(ctx, writer, count)
-			if err != nil {
-				return err
+			if err == nil {
+				err = writer.Close()
 			}
 
-			return writer.Close()
+			if verbose {
+				summary.finish(physical, false, err)
+			}
+
+			return err
 		},
 	}
 }
@@ -140,21 +220,4 @@ func outputEncoder(output io.Writer, encoding string) (io.WriteCloser, error) {
 	default:
 		return nil, fmt.Errorf("unsupported output encoding %q (use raw, hex, base32, base64, or base64url)", encoding)
 	}
-}
-
-func report(status provider.Status) {
-	source := status.Source
-	detail := fmt.Sprintf("%q [%s, group=%s, samples=%d, duration=%s] %s", source.Name, source.Kind, source.Group, status.Samples, status.Duration, status.Method)
-
-	if source.Exclusion != "" {
-		detail += " (excluded from physical: " + source.Exclusion + ")"
-	}
-
-	if status.Err != nil {
-		log.Warnf("%s: skipped: %v\n", detail, status.Err)
-
-		return
-	}
-
-	log.Infof("%s: passed\n", detail)
 }

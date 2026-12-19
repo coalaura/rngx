@@ -98,6 +98,7 @@ func hardwareSource(driver string) Source {
 				_, err := os.Readlink(binding + "/" + entry)
 				if strings.HasSuffix(entry, ".rng") && err == nil {
 					source.Kind = Physical
+					source.Origin = SoCSeed
 					source.Group = "soc-rng"
 				}
 			}

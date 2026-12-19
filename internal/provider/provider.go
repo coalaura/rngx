@@ -30,6 +30,8 @@ type Source struct {
 	Name      string
 	Group     string
 	Kind      Kind
+	Origin    Provenance
+	bound     *entropyBound
 	Exclusion string // Why this hardware path cannot supply direct physical output.
 	Read      func(context.Context, *Batch) error
 	observe   func(context.Context, *Result) error
@@ -43,11 +45,12 @@ type Source struct {
 type Batch [64]byte
 
 type Status struct {
-	Source   Source
-	Method   string
-	Samples  int
-	Duration time.Duration
-	Err      error
+	Source     Source
+	Method     string
+	Samples    int
+	FreshBytes int
+	Duration   time.Duration
+	Err        error
 }
 
 type Result struct {
@@ -323,7 +326,13 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 			}
 		}
 
-		if result.Err != nil || result.Data != nil {
+		if result.Err == nil && result.Data != nil {
+			result.FreshBytes = len(result.Data)
+
+			continue
+		}
+
+		if result.Err != nil {
 			continue
 		}
 

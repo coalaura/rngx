@@ -3,12 +3,14 @@ package generator
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -133,7 +135,7 @@ func TestPhysicalDiagnostics(t *testing.T) {
 		{Name: "excluded", Kind: provider.Physical, Exclusion: "unverified hypervisor", Read: func(context.Context, *provider.Batch) error {
 			panic("excluded source read")
 		}},
-		{Name: "failed", Group: "hardware", Kind: provider.Physical, Read: func(context.Context, *provider.Batch) error {
+		{Name: "failed", Group: "hardware", Kind: provider.Physical, Origin: provider.NativeSeed, Read: func(context.Context, *provider.Batch) error {
 			return errors.New("device offline")
 		}},
 	}
@@ -158,7 +160,7 @@ func TestPhysicalExhaustionAndRestart(t *testing.T) {
 	stream := Generator{Sources: []provider.Source{source}, registry: new(provider.Registry)}
 
 	err := stream.Physical(t.Context(), &output, 65)
-	if !errors.Is(err, ErrNoPhysical) || output.Len() != 64 || reads != 10 {
+	if !errors.Is(err, ErrNoPhysical) || output.Len() != 0 || reads != 10 {
 		t.Fatalf("exhaustion: %v after %d reads and %d bytes", err, reads, output.Len())
 	}
 
@@ -168,22 +170,175 @@ func TestPhysicalExhaustionAndRestart(t *testing.T) {
 
 	for range 2 {
 		err = stream.Physical(t.Context(), &output, 1)
-		if !errors.Is(err, ErrNoPhysical) || reads != 1 || output.Len() != 64 {
+		if !errors.Is(err, ErrNoPhysical) || reads != 1 || output.Len() != 0 {
 			t.Fatalf("replay: %v, %d reads, %d bytes", err, reads, output.Len())
 		}
+	}
+}
+
+// Every 64-byte batch and 512-byte subwindow stays within its bias
+// limits. Only the full 2048-byte test can detect the accumulated bias.
+func biasedBatch(index int) provider.Batch {
+	for nonce := 0; ; nonce++ {
+		batch := sha512.Sum512([]byte{byte(index), byte(nonce), byte(nonce >> 8)})
+		ones := 0
+
+		for _, value := range batch {
+			ones += bits.OnesCount8(value)
+		}
+
+		if ones >= 232 && ones <= 236 {
+			return batch
+		}
+	}
+}
+
+func injectFault(fault string, index, reads int, batch *provider.Batch) error {
+	switch fault {
+	case "bias":
+		*batch = biasedBatch(index)
+	case "lane":
+		if index > 24 {
+			for lane := 0; lane < len(batch); lane += 8 {
+				batch[lane] &= 127
+			}
+		}
+	case "period":
+		if index == 32 {
+			// Repeat a batch with no content-selected landmarks.
+			*batch = sha512.Sum512(binary.BigEndian.AppendUint64(nil, uint64(reads-6)))
+		}
+	case "incomplete":
+		if index == 32 {
+			return provider.ErrUnavailable
+		}
+	}
+
+	return nil
+}
+
+func TestLateWindowFailure(t *testing.T) {
+	faults := map[string]string{"bias": "long-term", "lane": "stuck hardware bit lane", "period": "periodic", "incomplete": "unavailable"}
+	prefixes := []int{0, 512}
+
+	for fault, reason := range faults {
+		for _, prefix := range prefixes {
+			t.Run(fmt.Sprintf("%s/after-%d", fault, prefix), func(t *testing.T) {
+				var reads int
+
+				source := mockHardware(&reads, 64)
+				read := source.Read
+				goodReads := prefix / 16
+
+				source.Read = func(ctx context.Context, batch *provider.Batch) error {
+					err := read(ctx, batch)
+					if err != nil || reads <= goodReads {
+						return err
+					}
+
+					return injectFault(fault, reads-goodReads, reads, batch)
+				}
+
+				var output bytes.Buffer
+
+				stream := Generator{Sources: []provider.Source{source}, registry: new(provider.Registry)}
+
+				err := stream.Physical(t.Context(), &output, int64(prefix+1))
+				if !errors.Is(err, ErrNoPhysical) || !strings.Contains(err.Error(), reason) || output.Len() != prefix || reads != goodReads+32 {
+					t.Fatalf("%d reads, %d bytes: %v", reads, output.Len(), err)
+				}
+			})
+		}
+	}
+}
+
+func TestCancelStagedWindow(t *testing.T) {
+	var (
+		reads  int
+		staged []*provider.Batch
+		output bytes.Buffer
+	)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	source := mockHardware(&reads, 32)
+	read := source.Read
+
+	source.Read = func(ctx context.Context, batch *provider.Batch) error {
+		staged = append(staged, batch)
+
+		return read(ctx, batch)
+	}
+
+	stream := Generator{Sources: []provider.Source{source}, registry: new(provider.Registry)}
+
+	stream.Report = func(status provider.Status) {
+		if status.Assurance() != provider.Qualified || status.FreshBytes != provider.WindowBytes {
+			t.Fatal("expected completed window")
+		}
+
+		cancel()
+	}
+
+	err := stream.Physical(ctx, &output, 1)
+	if !errors.Is(err, context.Canceled) || output.Len() != 0 || len(staged) != 32 {
+		t.Fatalf("cancellation: %d bytes, %v", output.Len(), err)
+	}
+
+	for _, batch := range staged {
+		if *batch != (provider.Batch{}) {
+			t.Fatal("retained staged data")
+		}
+	}
+}
+
+func TestPhysicalSourceDegradation(t *testing.T) {
+	var (
+		reads    [2]int
+		output   bytes.Buffer
+		rejected int
+	)
+
+	stable := mockHardware(&reads[0], 96)
+	stable.Name = "stable"
+	stable.Group = stable.Name
+
+	failing := mockHardware(&reads[1], 63)
+	failing.Name = "failing"
+	failing.Group = failing.Name
+
+	stream := Generator{Sources: []provider.Source{stable, failing}, registry: new(provider.Registry)}
+
+	stream.Report = func(status provider.Status) {
+		if status.Assurance() == provider.Rejected {
+			rejected++
+		}
+	}
+
+	err := stream.Physical(t.Context(), &output, 1025)
+	if err != nil || reads != [2]int{96, 63} || rejected != 1 {
+		t.Fatalf("reads=%v rejected=%d: %v", reads, rejected, err)
+	}
+
+	// Independent vector: SHA3-256 over framed, successive 128-byte
+	// slices from both fixtures for blocks 0..15, then only stable.
+	digest := sha256.Sum256(output.Bytes())
+	if hex.EncodeToString(digest[:]) != "2d1011865fa8286b3af98c0edff096cf3cbf22c58a54fd7ee579f07b220fc42b" {
+		t.Fatal("unexpected block inputs after source degradation")
 	}
 }
 
 func TestDependencyGroups(t *testing.T) {
 	var reads [3]int
 
-	sources := []provider.Source{mockHardware(&reads[0], 10), mockHardware(&reads[1], 10), mockHardware(&reads[2], 10)}
+	sources := []provider.Source{mockHardware(&reads[0], 64), mockHardware(&reads[1], 64), mockHardware(&reads[2], 64)}
 	sources[2].Group = "other"
 
 	stream := Generator{Sources: sources, registry: new(provider.Registry)}
 
-	err := stream.Physical(t.Context(), io.Discard, 33)
-	if err != nil || reads != [3]int{10, 8, 10} {
+	err := stream.Physical(t.Context(), io.Discard, 513)
+	if err != nil || reads != [3]int{64, 32, 64} {
 		t.Fatalf("selection: %v, reads %v", err, reads)
 	}
 }
@@ -217,11 +372,11 @@ func TestPhysicalShiftedReplay(t *testing.T) {
 
 		var output bytes.Buffer
 
-		source := provider.Source{Name: fmt.Sprintf("shift-%d", sourceID.Add(1)), Kind: provider.Physical, Read: read}
+		source := provider.Source{Name: fmt.Sprintf("shift-%d", sourceID.Add(1)), Kind: provider.Physical, Group: "test", Origin: provider.NativeSeed, Read: read}
 		stream := Generator{Sources: []provider.Source{source}, registry: new(provider.Registry)}
 
 		err := stream.Physical(t.Context(), &output, 96)
-		if !errors.Is(err, ErrNoPhysical) || output.Len() != 32 {
+		if !errors.Is(err, ErrNoPhysical) || output.Len() != 0 || position <= len(pattern) {
 			t.Fatalf("shift %d: emitted %d bytes: %v", shift, output.Len(), err)
 		}
 	}
@@ -230,7 +385,8 @@ func TestPhysicalShiftedReplay(t *testing.T) {
 func TestCanceledAndShortWrites(t *testing.T) {
 	var reads int
 
-	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 20)}, registry: new(provider.Registry)}
+	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 64)}, registry: new(provider.Registry)}
+
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
@@ -254,28 +410,40 @@ func TestCanceledAndShortWrites(t *testing.T) {
 func TestLocalReseed(t *testing.T) {
 	var reads int
 
-	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 10)}, registry: new(provider.Registry)}
+	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 64)}, registry: new(provider.Registry)}
 
 	err := stream.expand(t.Context(), io.Discard, reseedInterval+1, bytes.NewReader(make([]byte, seedSize*2)))
-	if err != nil || reads != 10 {
+	if err != nil || reads != 64 {
 		t.Fatalf("reseed: %v, reads %d", err, reads)
 	}
 }
 
 func BenchmarkPhysicalFixture(b *testing.B) {
+	sizes := []int64{1, 32, 512, 4096}
+
+	for _, size := range sizes {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			benchmarkPhysical(b, size)
+		})
+	}
+}
+
+func benchmarkPhysical(b *testing.B, size int64) {
 	var reads int
 
 	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 1<<30)}, registry: new(provider.Registry)}
 
 	b.ReportAllocs()
-	b.SetBytes(32)
+	b.SetBytes(size)
 
 	for b.Loop() {
-		err := stream.Physical(b.Context(), io.Discard, 32)
+		err := stream.Physical(b.Context(), io.Discard, size)
 		if err != nil {
 			b.Fatal(err)
 		}
 	}
+
+	b.ReportMetric(float64(reads)*64/float64(b.N), "hardware-B/op")
 }
 
 func BenchmarkSecureOS(b *testing.B) {
@@ -307,7 +475,7 @@ func mockHardware(reads *int, limit int) provider.Source {
 		return nil
 	}
 
-	return provider.Source{Name: fmt.Sprintf("fixture-%d", sourceID.Add(1)), Group: "test", Kind: provider.Physical, Read: read}
+	return provider.Source{Name: fmt.Sprintf("fixture-%d", sourceID.Add(1)), Group: "test", Kind: provider.Physical, Origin: provider.NativeSeed, Read: read}
 }
 
 func TestPhysicalRequiresFreshHardware(t *testing.T) {
@@ -320,7 +488,7 @@ func TestPhysicalRequiresFreshHardware(t *testing.T) {
 		t.Fatalf("generated-only input: %d bytes, %v", output.Len(), err)
 	}
 
-	stream.Sources = append(stream.Sources, provider.Source{Name: "test", Kind: provider.Physical, Read: fixedBatch})
+	stream.Sources = append(stream.Sources, provider.Source{Name: "test", Kind: provider.Physical, Group: "test", Origin: provider.NativeSeed, Read: fixedBatch})
 
 	err = stream.Physical(t.Context(), &output, 33)
 	if !errors.Is(err, ErrNoPhysical) || output.Len() != 0 {
