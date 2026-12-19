@@ -25,7 +25,15 @@ const (
 type Generator struct {
 	Sources  []provider.Source
 	Report   func(provider.Status)
+	Stats    *Stats
 	registry *provider.Registry
+}
+
+// Stats describes one request. OutputBytes counts writes before encoding.
+type Stats struct {
+	ConsumedBytes, OSSeedBytes, OutputBytes uint64
+	Minimum                                 provider.Assurance
+	BoundBits, ContributorLosses            int
 }
 
 var (
@@ -34,16 +42,16 @@ var (
 )
 
 func (generator Generator) Secure(ctx context.Context, output io.Writer, count int64) error {
-	if count <= 0 {
-		return nil
-	}
-
 	return generator.expand(ctx, output, count, rand.Reader)
 }
 
 // Physical drops failed sources for the rest of the request. An accepted
 // window belongs to this request only; never cache leftovers for later.
 func (generator Generator) Physical(ctx context.Context, output io.Writer, count int64) error {
+	if generator.Stats != nil {
+		*generator.Stats = Stats{}
+	}
+
 	if count <= 0 {
 		return nil
 	}
@@ -77,32 +85,29 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 		reasons = append(reasons, "no verified direct ARM64 hardware seed interface on "+runtime.GOOS)
 	}
 
-	groups := make(map[string]bool, len(sources))
+	var (
+		policy   provider.PhysicalPolicy
+		previous int
+	)
 
 	for count > 0 {
 		results := generator.registry.Collect(ctx, sources)
-		clear(groups)
+
+		window, selectionErr := policy.Select(results)
+		if generator.Stats != nil && previous > window.Contributors {
+			generator.Stats.ContributorLosses += previous - window.Contributors
+		}
+
+		previous = window.Contributors
 		sources = sources[:0]
 
 		for index := range results {
 			result := &results[index]
-			assurance := result.Assurance()
-
-			switch {
-			case result.Err != nil:
-			case assurance != provider.Validated && assurance != provider.Qualified, len(result.Data) != provider.WindowBytes:
-				result.Err = errors.New("incomplete or unqualified window")
-			case groups[result.Source.Group]:
-				result.Err = errors.New("dependency group already selected")
-			default:
-				groups[result.Source.Group] = true
-				sources = append(sources, result.Source)
-			}
 
 			if result.Err != nil {
-				clear(result.Data)
-				result.Data = nil
 				reasons = append(reasons, result.Source.Name+": "+result.Err.Error())
+			} else {
+				sources = append(sources, result.Source)
 			}
 
 			if generator.Report != nil {
@@ -110,22 +115,20 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 			}
 		}
 
-		if len(sources) == 0 {
+		if selectionErr != nil {
 			err := ctx.Err()
 			if err != nil {
 				return err
 			}
 
-			if len(reasons) > 0 {
-				return fmt.Errorf("%w: %s", ErrNoPhysical, strings.Join(reasons, "; "))
-			}
+			reasons = append(reasons, selectionErr.Error())
 
-			return ErrNoPhysical
+			return fmt.Errorf("%w: %s", ErrNoPhysical, strings.Join(reasons, "; "))
 		}
 
 		length := min(count, provider.WindowBytes/provider.InputBytes*32)
 
-		err := writeWindow(ctx, output, length, results)
+		err := generator.writeWindow(ctx, output, length, results, window)
 		if err != nil {
 			return err
 		}
@@ -136,19 +139,19 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 	return nil
 }
 
-func writeWindow(ctx context.Context, output io.Writer, count int64, results []provider.Result) error {
+func (generator Generator) writeWindow(ctx context.Context, output io.Writer, count int64, results []provider.Result, window provider.WindowAssurance) error {
 	defer provider.Clear(results)
 
 	var block [32]byte
 
 	for count > 0 {
-		condition(block[:], "physical", results, provider.InputBytes)
+		generator.condition(block[:], "physical", results, provider.InputBytes)
 
 		length := min(count, int64(len(block)))
 
 		err := ctx.Err()
 		if err == nil {
-			err = write(output, block[:length])
+			err = generator.write(output, block[:length], window)
 		}
 
 		clear(block[:])
@@ -175,7 +178,7 @@ func (generator Generator) seed(ctx context.Context, state *drbg, random io.Read
 	}
 
 	results := generator.registry.Collect(ctx, generator.Sources)
-	condition(material[seedSize:], domain, results, 0)
+	generator.condition(material[seedSize:], domain, results, 0)
 
 	if generator.Report != nil {
 		for index := range results {
@@ -195,6 +198,10 @@ func (generator Generator) seed(ctx context.Context, state *drbg, random io.Read
 		return fmt.Errorf("OS randomness (%s): %w", domain, err)
 	}
 
+	if generator.Stats != nil {
+		generator.Stats.OSSeedBytes += seedSize
+	}
+
 	if initial {
 		state.instantiate(material[:])
 	} else {
@@ -205,6 +212,14 @@ func (generator Generator) seed(ctx context.Context, state *drbg, random io.Read
 }
 
 func (generator Generator) expand(ctx context.Context, output io.Writer, count int64, random io.Reader) error {
+	if generator.Stats != nil {
+		*generator.Stats = Stats{}
+	}
+
+	if count <= 0 {
+		return nil
+	}
+
 	var state drbg
 
 	err := generator.seed(ctx, &state, random, true)
@@ -243,7 +258,7 @@ func (generator Generator) expand(ctx context.Context, output io.Writer, count i
 			return err
 		}
 
-		err = write(output, buffer[:length])
+		err = generator.write(output, buffer[:length], provider.WindowAssurance{})
 		clear(buffer[:length])
 
 		if err != nil {
@@ -297,7 +312,7 @@ func readSeed(ctx context.Context, random io.Reader, output []byte) error {
 // Consume one fresh slice per source, or the whole record for seeding.
 // Each field is prefixed by its byte length;
 // a group identifies possible dependencies, never additive entropy credit.
-func condition(output []byte, domain string, results []provider.Result, take int) {
+func (generator Generator) condition(output []byte, domain string, results []provider.Result, take int) {
 	digest := sha3.New256()
 	defer digest.Reset()
 
@@ -331,6 +346,11 @@ func condition(output []byte, domain string, results []provider.Result, take int
 		}
 
 		field(data)
+
+		if generator.Stats != nil {
+			generator.Stats.ConsumedBytes += uint64(len(data))
+		}
+
 		clear(data)
 		result.Data = result.Data[len(data):]
 	}
@@ -338,8 +358,20 @@ func condition(output []byte, domain string, results []provider.Result, take int
 	digest.Sum(output[:0])
 }
 
-func write(output io.Writer, data []byte) error {
+func (generator Generator) write(output io.Writer, data []byte, window provider.WindowAssurance) error {
 	written, err := output.Write(data)
+	stats := generator.Stats
+
+	if stats != nil && written > 0 {
+		stats.OutputBytes += uint64(written)
+
+		// Qualified windows have no established bound (zero internally).
+		if stats.Minimum == "" || window.BoundBits < stats.BoundBits {
+			stats.Minimum = window.Level
+			stats.BoundBits = window.BoundBits
+		}
+	}
+
 	if err != nil {
 		return err
 	}

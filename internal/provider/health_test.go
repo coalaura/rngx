@@ -13,29 +13,65 @@ import (
 	"time"
 )
 
-func TestHealthBudget(t *testing.T) {
-	// Union bound, including the 384 extra bytes at startup. Count every
-	// possible start even for overlapping runs. Lane tests see 64 trials.
-	volume := float64(1<<42 + 384)
-	batches := volume / 64
-	windows := volume / 512
+const tibibyte = 1 << 40
+
+type physicalWorkload struct {
+	request int64
+	raw     int64
+	budget  float64
+}
+
+// Count every possible start even for overlapping runs. Lane tests see 64 trials.
+func hardwareUnionBound(staged int64) float64 {
+	volume := float64(staged)
+	batches := volume / float64(len(Batch{}))
+	windows := volume / proportionBytes
 
 	bound := volume * math.Pow(1.0/256, byteRun-1)
 	bound += windows * binomialTail(511, 1.0/256, byteMatches-1)
 	bound += batches * 256 * binomialTail(64, 1.0/256, batchFrequency)
 	bound += batches * 2 * binomialTail(512, 0.5, 257+batchDeviation)
 	bound += windows * 2 * binomialTail(4096, 0.5, 2049+windowDeviation)
-	bound += windows / 4 * 2 * binomialTail(16384, 0.5, 8193+longDeviation)
+	bound += volume / WindowBytes * 2 * binomialTail(16384, 0.5, 8193+longDeviation)
 	bound += (batches*(2*16+28) + windows*2*64) / (1 << 64)
 
 	// Allow for 16-byte matches and hash collisions, including all
 	// unaligned comparisons. Landmark selection fixes six bits.
 	bound += volume * (2*replayBlocks + 512) * 2 / math.Exp2(122)
 
-	t.Logf("hardware union bound %.3g", bound)
+	return bound
+}
+
+func TestHealthBudget(t *testing.T) {
+	bound := hardwareUnionBound(4 * tibibyte)
+	t.Logf("4 TiB raw hardware input per source: union bound %.3g", bound)
 
 	if !(bound < 1e-6) {
-		t.Fatal("cumulative false positive budget exceeded")
+		t.Fatal("raw input false positive budget exceeded")
+	}
+
+	// Charge the full last window of each successful physical request,
+	// including unused digest slices. No sharing between requests.
+	workloads := []physicalWorkload{
+		{tibibyte, 4 * tibibyte, 1e-6},
+		{1, 2048 * tibibyte, 2e-4},
+		{32, 64 * tibibyte, 6e-6},
+		{512, 4 * tibibyte, 1e-6},
+		{4096, 4 * tibibyte, 1e-6},
+	}
+
+	for _, workload := range workloads {
+		requests := tibibyte / workload.request
+		perWindow := int64(WindowBytes / InputBytes * 32)
+		windows := (workload.request + perWindow - 1) / perWindow
+		staged := requests * windows * WindowBytes
+		bound := hardwareUnionBound(staged)
+
+		t.Logf("1 TiB physical output, %d requests of %d B: %d TiB raw per source, union bound %.3g", requests, workload.request, staged/tibibyte, bound)
+
+		if staged != workload.raw || !(bound > 0 && bound < workload.budget) {
+			t.Fatalf("unexpected staging or output budget for %d B requests", workload.request)
+		}
 	}
 
 	// Per source per TiB at the normal reseed cadence, including startup.

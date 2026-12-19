@@ -18,8 +18,8 @@ const (
 	longWindows     = 4
 	WindowBytes     = longWindows * proportionBytes
 
-	// Per source: budget < 1e-6 over 4 TiB of IID bytes (about 1 TiB
-	// physical output). TestHealthBudget includes all windows and lanes.
+	// Per source: budget < 1e-6 over 4 TiB of IID raw input.
+	// Output coverage depends on the discarded tail of every request.
 	byteRun         = 10
 	byteMatches     = 25
 	batchFrequency  = 15

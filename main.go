@@ -23,8 +23,14 @@ type unbufferedWriter struct {
 }
 
 type diagnostics struct {
-	accepted, rejected, physical uint64
-	fresh                        uint64
+	generator.Stats
+	accepted, rejected, collected, hardwareRead uint64
+	stdout                                      countingWriter
+}
+
+type countingWriter struct {
+	output io.Writer
+	bytes  uint64
 }
 
 var log = minimal.New(minimal.ToStdErr())
@@ -33,10 +39,22 @@ func (unbufferedWriter) Close() error {
 	return nil
 }
 
+func (writer *countingWriter) Write(data []byte) (int, error) {
+	written, err := writer.output.Write(data)
+	writer.bytes += uint64(written)
+
+	return written, err
+}
+
 func (summary *diagnostics) report(status provider.Status) {
 	source := status.Source
 	assurance := status.Assurance()
 	checks := "incomplete"
+	summary.collected += uint64(status.FreshBytes)
+
+	if source.Kind != provider.Observation {
+		summary.hardwareRead += uint64(status.Samples)
+	}
 
 	if status.FreshBytes > 0 {
 		checks = "activity,series-replay"
@@ -68,34 +86,43 @@ func (summary *diagnostics) report(status provider.Status) {
 	}
 
 	summary.accepted++
-	summary.fresh += uint64(status.FreshBytes)
-
-	if assurance == provider.Validated || assurance == provider.Qualified {
-		summary.physical++
-	}
 
 	log.Infof("%s: passed\n", detail)
 }
 
-func (summary *diagnostics) finish(physical, probe bool, err error) {
+func (summary *diagnostics) line(physical, probe bool, err error) string {
 	mode := "secure"
-	method := "SHA3-256 local input + mandatory OS randomness (48 B/seed), HMAC_DRBG-SHA-256"
 	status := "success"
+	detail := ""
 
-	if physical {
-		mode = "physical"
-		method = fmt.Sprintf("SHA3-256, %d fresh B/source/block, no expansion", provider.InputBytes)
-	}
-
-	if probe {
+	switch {
+	case probe:
+		mode = "probe"
 		status = "probe-only"
+		detail = "conditioning=none"
+	case physical:
+		mode = "physical"
+		minimum := summary.Minimum
+		bound := "unverified"
+
+		switch minimum {
+		case "":
+			minimum = "none"
+			bound = "none"
+		case provider.Validated:
+			bound = fmt.Sprintf(">=%d bits/%d B", summary.BoundBits, provider.InputBytes)
+		}
+
+		detail = fmt.Sprintf("conditioning=SHA3-256 minimum_assurance=%s contributor_losses=%d input_entropy_bound=%q sha3_full_entropy_target=%d bits/block", minimum, summary.ContributorLosses, bound, provider.TargetBits)
+	default:
+		detail = fmt.Sprintf("conditioning=%q os_seed_bytes=%d local_entropy=unverified", "SHA3-256 local input + mandatory OS randomness, HMAC_DRBG-SHA-256", summary.OSSeedBytes)
 	}
 
 	if err != nil {
 		status = "failed"
 	}
 
-	log.Infof("mode=%s status=%s conditioning=%q accepted=%d rejected=%d physical_windows=%d accepted_fresh_bytes=%d entropy=unverified sha3_full_entropy_target=%d bits/block\n", mode, status, method, summary.accepted, summary.rejected, summary.physical, summary.fresh, provider.TargetBits)
+	return fmt.Sprintf("mode=%s status=%s %s accepted=%d rejected=%d hardware_read_bytes=%d collected_bytes=%d consumed_bytes=%d output_bytes=%d stdout_bytes=%d", mode, status, detail, summary.accepted, summary.rejected, summary.hardwareRead, summary.collected, summary.ConsumedBytes, summary.OutputBytes, summary.stdout.bytes)
 }
 
 func main() {
@@ -155,16 +182,23 @@ func command(output io.Writer) *cli.Command {
 				return errors.New("byte count must be non-negative")
 			}
 
-			writer, err := outputEncoder(output, command.String("encoding"))
+			var summary diagnostics
+
+			verbose := command.Bool("verbose")
+			destination := output
+
+			if verbose {
+				summary.stdout.output = output
+				destination = &summary.stdout
+			}
+
+			writer, err := outputEncoder(destination, command.String("encoding"))
 			if err != nil {
 				return err
 			}
 
 			sources := provider.DiscoverContext(ctx)
 			physical := command.Bool("physical")
-			verbose := command.Bool("verbose")
-
-			var summary diagnostics
 
 			if command.Bool("sources") {
 				results := provider.Collect(ctx, sources)
@@ -174,7 +208,7 @@ func command(output io.Writer) *cli.Command {
 					summary.report(results[index].Status)
 				}
 
-				summary.finish(physical, true, ctx.Err())
+				log.Infoln(summary.line(physical, true, ctx.Err()))
 
 				return ctx.Err()
 			}
@@ -183,6 +217,7 @@ func command(output io.Writer) *cli.Command {
 
 			if verbose {
 				stream.Report = summary.report
+				stream.Stats = &summary.Stats
 			}
 
 			generate := stream.Secure
@@ -197,7 +232,7 @@ func command(output io.Writer) *cli.Command {
 			}
 
 			if verbose {
-				summary.finish(physical, false, err)
+				log.Infoln(summary.line(physical, false, err))
 			}
 
 			return err

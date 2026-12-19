@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coalaura/rngx/internal/provider"
 )
 
 func TestDiagnostics(t *testing.T) {
@@ -16,13 +18,13 @@ func TestDiagnostics(t *testing.T) {
 	if flag != "" {
 		var output bytes.Buffer
 
-		expected := 32
+		expected := 44
 
 		if flag == "--sources" {
 			expected = 0
 		}
 
-		err := command(&output).Run(t.Context(), []string{"rngx", flag})
+		err := command(&output).Run(t.Context(), []string{"rngx", flag, "-e", "base64"})
 		if err != nil || output.Len() != expected {
 			t.Fatalf("%s: %d bytes, %v", flag, output.Len(), err)
 		}
@@ -47,10 +49,46 @@ func TestDiagnostics(t *testing.T) {
 		text := diagnostics.String()
 		fields := []string{"group=", "provenance=", "assurance=", "entropy=unverified", "fresh_bytes=", "checks=", "rejected=", "conditioning=", "status=" + status}
 
+		if option == "--sources" {
+			fields = append(fields, "mode=probe", "conditioning=none", "consumed_bytes=0 output_bytes=0 stdout_bytes=0")
+		} else {
+			fields = append(fields, "mode=secure", "os_seed_bytes=48", "output_bytes=32 stdout_bytes=44")
+		}
+
+		if strings.Contains(text, "sha3_full_entropy_target") || strings.Contains(text, "minimum_assurance") {
+			t.Errorf("unexpected physical claims: %s", text)
+		}
+
 		for _, field := range fields {
 			if !strings.Contains(text, field) {
 				t.Errorf("%s missing %s on stderr", option, field)
 			}
+		}
+	}
+}
+
+func TestPhysicalSummary(t *testing.T) {
+	var summary diagnostics
+
+	summary.report(provider.Status{FreshBytes: 2048, Samples: 2048, Err: context.Canceled})
+
+	line := summary.line(true, false, context.Canceled)
+	if !strings.Contains(line, "minimum_assurance=none") || !strings.Contains(line, "collected_bytes=2048 consumed_bytes=0 output_bytes=0") {
+		t.Fatal(line)
+	}
+
+	summary.Minimum = provider.Validated
+	summary.BoundBits = 384
+	summary.ContributorLosses = 1
+	summary.ConsumedBytes = 128
+	summary.OutputBytes = 1
+
+	line = summary.line(true, false, context.Canceled)
+	fields := []string{"mode=physical status=failed", "minimum_assurance=Validated contributor_losses=1", `input_entropy_bound=">=384 bits/128 B"`, "sha3_full_entropy_target=320 bits/block", "consumed_bytes=128 output_bytes=1"}
+
+	for _, field := range fields {
+		if !strings.Contains(line, field) {
+			t.Fatalf("missing %s: %s", field, line)
 		}
 	}
 }

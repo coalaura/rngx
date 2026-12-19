@@ -241,11 +241,21 @@ func TestLateWindowFailure(t *testing.T) {
 
 				var output bytes.Buffer
 
-				stream := Generator{Sources: []provider.Source{source}, registry: new(provider.Registry)}
+				stream := Generator{Sources: []provider.Source{source}, Stats: new(Stats), registry: new(provider.Registry)}
 
 				err := stream.Physical(t.Context(), &output, int64(prefix+1))
 				if !errors.Is(err, ErrNoPhysical) || !strings.Contains(err.Error(), reason) || output.Len() != prefix || reads != goodReads+32 {
 					t.Fatalf("%d reads, %d bytes: %v", reads, output.Len(), err)
+				}
+
+				var expected Stats
+
+				if prefix > 0 {
+					expected = Stats{Minimum: provider.Qualified, OutputBytes: 512, ConsumedBytes: 2048, ContributorLosses: 1}
+				}
+
+				if *stream.Stats != expected {
+					t.Fatalf("failed window: %+v", stream.Stats)
 				}
 			})
 		}
@@ -308,7 +318,7 @@ func TestPhysicalSourceDegradation(t *testing.T) {
 	failing.Name = "failing"
 	failing.Group = failing.Name
 
-	stream := Generator{Sources: []provider.Source{stable, failing}, registry: new(provider.Registry)}
+	stream := Generator{Sources: []provider.Source{stable, failing}, Stats: new(Stats), registry: new(provider.Registry)}
 
 	stream.Report = func(status provider.Status) {
 		if status.Assurance() == provider.Rejected {
@@ -321,11 +331,36 @@ func TestPhysicalSourceDegradation(t *testing.T) {
 		t.Fatalf("reads=%v rejected=%d: %v", reads, rejected, err)
 	}
 
+	expected := Stats{Minimum: provider.Qualified, ContributorLosses: 1, OutputBytes: 1025, ConsumedBytes: 3*2048 + 128}
+	if *stream.Stats != expected {
+		t.Fatalf("degraded stream: %+v", stream.Stats)
+	}
+
 	// Independent vector: SHA3-256 over framed, successive 128-byte
 	// slices from both fixtures for blocks 0..15, then only stable.
 	digest := sha256.Sum256(output.Bytes())
 	if hex.EncodeToString(digest[:]) != "2d1011865fa8286b3af98c0edff096cf3cbf22c58a54fd7ee579f07b220fc42b" {
 		t.Fatal("unexpected block inputs after source degradation")
+	}
+}
+
+func TestPhysicalStaging(t *testing.T) {
+	// Per request, including the first digest in a partially used window.
+	consumption := map[int64]uint64{1: 128, 32: 128, 512: 2048, 513: 2176, 4096: 16384}
+	staging := map[int64]int{1: 2048, 32: 2048, 512: 2048, 513: 4096, 4096: 16384}
+
+	for size, staged := range staging {
+		var reads int
+
+		source := mockHardware(&reads, 2*staged/64)
+		stream := Generator{Sources: []provider.Source{source}, Stats: new(Stats), registry: new(provider.Registry)}
+
+		for request := 1; request <= 2; request++ {
+			err := stream.Physical(t.Context(), io.Discard, size)
+			if err != nil || reads*64 != request*staged || stream.Stats.ConsumedBytes != consumption[size] || stream.Stats.OutputBytes != uint64(size) {
+				t.Fatalf("%d B request %d: reads=%d stats=%+v err=%v", size, request, reads, stream.Stats, err)
+			}
+		}
 	}
 }
 
@@ -410,11 +445,42 @@ func TestCanceledAndShortWrites(t *testing.T) {
 func TestLocalReseed(t *testing.T) {
 	var reads int
 
-	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 64)}, registry: new(provider.Registry)}
+	stream := Generator{Sources: []provider.Source{mockHardware(&reads, 64)}, Stats: new(Stats), registry: new(provider.Registry)}
 
 	err := stream.expand(t.Context(), io.Discard, reseedInterval+1, bytes.NewReader(make([]byte, seedSize*2)))
 	if err != nil || reads != 64 {
 		t.Fatalf("reseed: %v, reads %d", err, reads)
+	}
+
+	expected := Stats{ConsumedBytes: 4096, OSSeedBytes: 96, OutputBytes: reseedInterval + 1}
+	if *stream.Stats != expected {
+		t.Fatalf("reseed: %+v", stream.Stats)
+	}
+}
+
+func TestEmittedAssurance(t *testing.T) {
+	stream := Generator{Stats: new(Stats)}
+	strong := provider.WindowAssurance{Level: provider.Validated, BoundBits: 512}
+	weak := provider.WindowAssurance{Level: provider.Qualified}
+	data := make([]byte, 32)
+
+	err := stream.write(shortWriter{}, data, strong)
+	if !errors.Is(err, io.ErrShortWrite) || stream.Stats.OutputBytes != 31 || stream.Stats.BoundBits != 512 {
+		t.Fatalf("partial write: %+v, %v", stream.Stats, err)
+	}
+
+	err = stream.write(shortWriter{}, data[:1], weak)
+	if !errors.Is(err, io.ErrShortWrite) || stream.Stats.Minimum != provider.Validated {
+		t.Fatalf("empty write: %+v, %v", stream.Stats, err)
+	}
+
+	windows := []provider.WindowAssurance{weak, strong}
+
+	for _, window := range windows {
+		err = stream.write(io.Discard, data, window)
+		if err != nil || stream.Stats.Minimum != provider.Qualified || stream.Stats.BoundBits != 0 {
+			t.Fatalf("minimum: %+v, %v", stream.Stats, err)
+		}
 	}
 }
 

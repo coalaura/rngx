@@ -1,5 +1,10 @@
 package provider
 
+import (
+	"errors"
+	"fmt"
+)
+
 const (
 	Validated             Assurance = "Validated"
 	Qualified             Assurance = "Qualified"
@@ -16,6 +21,19 @@ const (
 type Assurance string
 
 type Provenance string
+
+// PhysicalPolicy belongs to one request. Only selected contributors are
+// collected again, so a failed path cannot rejoin partway through a stream.
+type PhysicalPolicy struct {
+	floor  Assurance
+	groups map[string]int
+}
+
+type WindowAssurance struct {
+	Level        Assurance
+	BoundBits    int
+	Contributors int
+}
 
 // Requires evidence for EACH fresh InputBytes slice, conditional on prior
 // output and potentially correlated inputs. No discovered path has this yet.
@@ -74,4 +92,73 @@ func (status Status) EntropyBits() int {
 	}
 
 	return 0
+}
+
+// Select keeps discovery order on ties. A validated bound is conditional
+// on the other inputs, so use the strongest single bound, never their sum.
+func (policy *PhysicalPolicy) Select(results []Result) (WindowAssurance, error) {
+	if policy.groups == nil {
+		policy.groups = make(map[string]int, len(results))
+	}
+
+	clear(policy.groups)
+
+	for index := range results {
+		result := &results[index]
+		if result.Err != nil {
+			continue
+		}
+
+		level := result.Assurance()
+		if len(result.Data) != WindowBytes || (level != Qualified && level != Validated) {
+			result.Err = errors.New("incomplete or unqualified window")
+
+			continue
+		}
+
+		group := result.Source.Group
+
+		previous, found := policy.groups[group]
+		if !found || result.EntropyBits() > results[previous].EntropyBits() {
+			policy.groups[group] = index
+		}
+	}
+
+	window := WindowAssurance{Level: Rejected, Contributors: len(policy.groups)}
+
+	for index := range results {
+		result := &results[index]
+		if result.Err == nil && policy.groups[result.Source.Group] != index {
+			result.Err = errors.New("dependency group already selected")
+		}
+
+		if result.Err != nil {
+			clear(result.Data)
+			result.Data = nil
+
+			continue
+		}
+
+		if window.Level == Rejected || result.EntropyBits() > window.BoundBits {
+			window.Level = result.Assurance()
+			window.BoundBits = result.EntropyBits()
+		}
+	}
+
+	required := policy.floor
+	if required == "" {
+		required = Qualified
+	}
+
+	if window.Level == Rejected || (required == Validated && window.Level != Validated) {
+		Clear(results)
+
+		return window, fmt.Errorf("physical assurance below required %s: got %s", required, window.Level)
+	}
+
+	if policy.floor == "" {
+		policy.floor = window.Level
+	}
+
+	return window, nil
 }

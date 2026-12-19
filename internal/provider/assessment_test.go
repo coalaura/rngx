@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -22,13 +23,15 @@ const assessmentFloor = 32
 const assessmentRounds = 6
 
 type rawSeries struct {
-	Name     string
-	Method   string
-	Failure  string
-	Attempts int
-	Rejected int
-	Times    []time.Duration
-	Values   []int64
+	Name      string
+	Method    string
+	Failure   string
+	Planned   int // Zero means no predetermined fixed size.
+	Truncated bool
+	Attempts  int
+	Rejected  int
+	Times     []time.Duration
+	Values    []int64
 }
 
 type reading struct {
@@ -37,6 +40,7 @@ type reading struct {
 }
 
 type capture struct {
+	planned   int
 	attempts  int
 	rejected  int
 	stream    chan reading
@@ -109,15 +113,26 @@ func empiricalMinEntropy(values []int64) float64 {
 
 // For fixed-size IID trials only: apply one-sided Hoeffding to the true
 // modal symbol, whose observed frequency cannot exceed the sample mode.
-// Neither independence nor fixed stopping is guaranteed in these captures.
-func iidMarginalEstimate(entropy float64, count int) float64 {
-	if count < assessmentFloor {
-		return math.NaN()
+// IID remains an assumption even when the sampling plan is satisfied.
+func (trial *rawSeries) iidMarginalEstimate(entropy float64) (float64, string) {
+	count := len(trial.Values)
+
+	switch {
+	case trial.Truncated:
+		return math.NaN(), "truncated capture"
+	case trial.Planned <= 0:
+		return math.NaN(), "adaptive or unspecified capture size"
+	case trial.Failure != "" || trial.Rejected != 0 || trial.Attempts != 1:
+		return math.NaN(), "failed, rejected or repeated collection"
+	case count != trial.Planned || len(trial.Times) != count:
+		return math.NaN(), "capture does not match fixed plan"
+	case count < assessmentFloor:
+		return math.NaN(), "insufficient samples"
 	}
 
 	margin := math.Sqrt(math.Log(100) / (2 * float64(count)))
 
-	return -math.Log2(min(1, math.Exp2(-entropy)+margin))
+	return -math.Log2(min(1, math.Exp2(-entropy)+margin)), ""
 }
 
 // Pearson correlation of the common prefix. Constant series give NaN.
@@ -170,11 +185,6 @@ func TestAssessment(t *testing.T) {
 		t.Fatal("incorrect modal probability")
 	}
 
-	estimate := iidMarginalEstimate(1, 200)
-	if estimate <= 0 || estimate >= 1 || iidMarginalEstimate(0, 200) != 0 || !math.IsNaN(iidMarginalEstimate(1, 2)) {
-		t.Fatal("incorrect marginal adjustment")
-	}
-
 	auto := correlation(repeated, repeated[1:])
 	cross := correlation(repeated, scaled)
 
@@ -185,6 +195,59 @@ func TestAssessment(t *testing.T) {
 	period, peak := strongestPeriod(repeated)
 	if period != 2 || peak != 1 || agreement(repeated, constant) != 0.5 {
 		t.Fatal("missed periodicity or incorrect restart agreement")
+	}
+}
+
+func TestIIDEligibility(t *testing.T) {
+	trial := rawSeries{Planned: 200, Attempts: 1, Values: make([]int64, 200), Times: make([]time.Duration, 200)}
+
+	estimate, reason := trial.iidMarginalEstimate(1)
+	constant, _ := trial.iidMarginalEstimate(0)
+
+	if estimate <= 0 || estimate >= 1 || math.IsNaN(estimate) || reason != "" || constant != 0 {
+		t.Fatal("incorrect marginal adjustment")
+	}
+
+	cases := map[string]func(*rawSeries){
+		"adaptive": func(series *rawSeries) {
+			series.Planned = 0
+		},
+		"partial": func(series *rawSeries) {
+			series.Planned++
+		},
+		"excess": func(series *rawSeries) {
+			series.Planned--
+		},
+		"missing times": func(series *rawSeries) {
+			series.Times = nil
+		},
+		"truncated": func(series *rawSeries) {
+			series.Truncated = true
+		},
+		"failed": func(series *rawSeries) {
+			series.Failure = "timeout"
+		},
+		"rejected": func(series *rawSeries) {
+			series.Rejected++
+		},
+		"repeated": func(series *rawSeries) {
+			series.Attempts++
+		},
+		"short": func(series *rawSeries) {
+			series.Planned = 2
+			series.Values = series.Values[:2]
+			series.Times = series.Times[:2]
+		},
+	}
+
+	for name, change := range cases {
+		series := trial
+		change(&series)
+
+		estimate, reason := series.iidMarginalEstimate(1)
+		if !math.IsNaN(estimate) || reason == "" {
+			t.Errorf("%s: %g %s", name, estimate, reason)
+		}
 	}
 }
 
@@ -239,12 +302,8 @@ func TestRawCollectors(t *testing.T) {
 			current[trial.Name] = values
 			t.Logf("start=%d %s rejected=%d/%d", restart, trial.Name, trial.Rejected, trial.Attempts)
 
-			if len(values) < assessmentFloor {
-				trial.Failure = "insufficient samples " + trial.Failure
-			}
-
 			if len(values) < 2 {
-				t.Logf("start=%d %s %s n=%d %s", restart, trial.Name, trial.Method, len(values), trial.Failure)
+				t.Logf("start=%d %s %s n=%d IID estimate unavailable: insufficient samples %s", restart, trial.Name, trial.Method, len(values), trial.Failure)
 
 				continue
 			}
@@ -258,10 +317,16 @@ func TestRawCollectors(t *testing.T) {
 			period, peak := strongestPeriod(values)
 			deviation := math.Sqrt(stats.varianceLeft / float64(len(values)-1))
 			entropy := empiricalMinEntropy(values)
-			adjusted := iidMarginalEstimate(entropy, len(values))
+			adjusted, reason := trial.iidMarginalEstimate(entropy)
+			confidence := "IID estimate unavailable: " + reason
+
+			if reason == "" {
+				confidence = fmt.Sprintf("iid-only-lower99=%.3f", adjusted)
+			}
+
 			auto := correlation(values, values[1:])
 
-			t.Logf("start=%d %s %s n=%d sd=%.3g marginal-log2(1/pmax)=%.3f iid-only-lower99=%.3f lag1=%.3f peak-match=%.3f@%d %s", restart, trial.Name, trial.Method, len(values), deviation, entropy, adjusted, auto, peak, period, trial.Failure)
+			t.Logf("start=%d %s %s n=%d sd=%.3g marginal-log2(1/pmax)=%.3f %s lag1=%.3f peak-match=%.3f@%d %s", restart, trial.Name, trial.Method, len(values), deviation, entropy, confidence, auto, peak, period, trial.Failure)
 
 			prior := previous[trial.Name]
 			if min(len(prior), len(values)) >= assessmentFloor {
@@ -316,6 +381,12 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 
 		tap := &captures[index]
 		tap.stream = make(chan reading, limit)
+
+		// A buffer limit is not a sampling plan. Only a single direct
+		// hardware read sequence is known here to require exactly one window.
+		if source.Kind != Observation && source.Read != nil && source.nextPoll == nil && source.burst == nil {
+			tap.planned = WindowBytes
+		}
 
 		if len(source.lanes) > 0 {
 			tap.lanes = make([]capture, len(source.lanes))
@@ -454,13 +525,13 @@ func (tap *capture) offerBurst(elapsed time.Duration, total int64, record []byte
 }
 
 func (tap *capture) series(name string, result *Result) rawSeries {
-	trial := rawSeries{Name: name, Method: result.Method, Attempts: tap.attempts, Rejected: tap.rejected}
+	trial := rawSeries{Name: name, Method: result.Method, Attempts: tap.attempts, Rejected: tap.rejected, Planned: tap.planned, Truncated: tap.truncated.Load()}
 
 	if result.Err != nil {
 		trial.Failure = result.Err.Error()
 	}
 
-	if tap.truncated.Load() {
+	if trial.Truncated {
 		trial.Failure += " truncated capture"
 	}
 
