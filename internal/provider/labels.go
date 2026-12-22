@@ -13,6 +13,47 @@ type Aliases struct {
 	counts map[string]int
 }
 
+// NewAliases reserves numbers before a source can be skipped, rejected or consumed.
+func NewAliases(sources []Source) Aliases {
+	aliases := Aliases{names: make(map[string]string, len(sources)), counts: make(map[string]int)}
+
+	for index := range sources {
+		aliases.Name(sources[index].Name, sources[index].Group)
+	}
+
+	return aliases
+}
+
+func (source Source) EvidenceLabel() string {
+	switch source.Evidence {
+	case "unknown", "ambiguous", "ineligible", "E183:related/r32-only", "E293:related/restricted":
+		return source.Evidence
+	}
+
+	return ""
+}
+
+func (source Source) ProvenanceLabel() Provenance {
+	if source.Origin != NativeSeed && source.Origin != SoCSeed {
+		source.Origin = ""
+	}
+
+	return source.Provenance()
+}
+
+func PublicFamily(group string) string {
+	switch group {
+	case "cpu-rng", "virtual-rng", "tpm", "clock", "cpu-timing", "kernel-hwrng", "soc-rng", "storage", "network":
+		return group
+	}
+
+	if strings.HasPrefix(group, "telemetry:") {
+		return "telemetry"
+	}
+
+	return "other"
+}
+
 func (aliases *Aliases) Name(name, group string) string {
 	if label, ok := aliases.names[name]; ok {
 		return label

@@ -84,7 +84,7 @@ func command(output io.Writer) *cli.Command {
 			&cli.BoolFlag{
 				Name:    "verbose",
 				Aliases: []string{"v"},
-				Usage:   "summarize contributions and generation on stderr",
+				Usage:   "show generation summaries or extended source details on stderr",
 			},
 		},
 		Action: func(ctx context.Context, command *cli.Command) error {
@@ -118,6 +118,7 @@ func command(output io.Writer) *cli.Command {
 			physical := command.Bool("physical")
 
 			if command.Bool("sources") {
+				summary.prepare(sources, verbose)
 				results := provider.Collect(ctx, sources)
 				provider.Clear(results)
 
@@ -133,6 +134,7 @@ func command(output io.Writer) *cli.Command {
 			stream := generator.Generator{Sources: sources}
 
 			if verbose {
+				summary.prepare(sources, false)
 				stream.Report = summary.report
 				stream.Consumed = summary.consume
 				stream.Stats = &summary.Stats

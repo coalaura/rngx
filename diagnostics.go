@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"strings"
+	"time"
 
 	"github.com/coalaura/rngx/internal/generator"
 	"github.com/coalaura/rngx/internal/provider"
@@ -14,11 +15,14 @@ import (
 
 type diagnostics struct {
 	generator.Stats
-	stdout  countingWriter
-	aliases provider.Aliases
-	rows    map[string]*sourceRow
-	ordered []*sourceRow
-	losses  int
+	stdout              countingWriter
+	aliases             provider.Aliases
+	rows                map[string]*sourceRow
+	ordered             []*sourceRow
+	losses              int
+	acquired, collected uint64
+	accepted, rejected  int
+	detailed            bool
 }
 
 type sourceRow struct {
@@ -27,6 +31,39 @@ type sourceRow struct {
 	exclusion            string
 	inputs, consumed     uint64
 	active               bool
+	group, evidence      string
+	provenance           provider.Provenance
+	duration             time.Duration
+}
+
+func (summary *diagnostics) prepare(sources []provider.Source, detailed bool) {
+	summary.aliases = provider.NewAliases(sources)
+	summary.rows = make(map[string]*sourceRow, len(sources))
+	summary.ordered = make([]*sourceRow, 0, len(sources))
+	summary.detailed = detailed
+
+	if !detailed {
+		return
+	}
+
+	groups := make(map[string]string)
+
+	for index := range sources {
+		source := &sources[index]
+		row := summary.row(*source)
+		row.group = provider.PublicFamily(source.Group)
+
+		if row.group != source.Group {
+			if _, ok := groups[source.Group]; !ok {
+				groups[source.Group] = fmt.Sprintf("%s.%03d", row.group, len(groups)+1)
+			}
+
+			row.group = groups[source.Group]
+		}
+
+		row.provenance = source.ProvenanceLabel()
+		row.evidence = source.EvidenceLabel()
+	}
 }
 
 func (summary *diagnostics) row(source provider.Source) *sourceRow {
@@ -58,15 +95,26 @@ func (summary *diagnostics) consume(status provider.Status, count int) {
 func (summary *diagnostics) report(status provider.Status) {
 	row := summary.row(status.Source)
 	row.latest = status.Assurance()
+	row.duration = status.Duration
+
+	summary.collected += uint64(status.FreshBytes)
+
+	if status.Source.Kind != provider.Observation {
+		summary.acquired += uint64(status.Samples)
+	}
 
 	if row.latest != provider.Rejected {
+		summary.accepted++
 		row.health = "Passed"
 
 		return
 	}
 
+	summary.rejected++
+
 	if row.active {
 		summary.losses++
+
 		row.active = false
 	}
 
@@ -128,6 +176,15 @@ func (summary *diagnostics) inventory(output io.Writer, err error) {
 			}
 
 			fmt.Fprintf(output, "  %-24s %-14s %-13s %s\n", row.name, row.health, row.latest, physical)
+
+			if summary.detailed {
+				fmt.Fprintf(output, "    Dependency group: %s. Acquisition: %s.\n", row.group, row.duration)
+				fmt.Fprintf(output, "    Provenance: %s.\n", row.provenance)
+
+				if row.evidence != "" {
+					fmt.Fprintf(output, "    Hardware evidence (%s): %s.\n", provider.EvidenceVersion, row.evidence)
+				}
+			}
 		}
 	}
 
@@ -188,6 +245,7 @@ func (summary *diagnostics) generation(output io.Writer, physical bool, count in
 	}
 
 	fmt.Fprintf(output, "\nLocal contributors: %d, consumed: %d B, contributor losses: %d\n", contributors, summary.ConsumedBytes, losses)
+	fmt.Fprintf(output, "Source checks: %d accepted, %d rejected. Hardware acquired: %d B, local collected: %d B.\n", summary.accepted, summary.rejected, summary.acquired, summary.collected)
 	fmt.Fprintf(output, "%s: %d B before encoding, %d B written to stdout.\n", status, summary.OutputBytes, summary.stdout.bytes)
 }
 

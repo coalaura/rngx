@@ -22,11 +22,13 @@ func TestDiagnostics(t *testing.T) {
 
 		expected := 44
 
-		if flag == "--sources" {
+		if strings.HasPrefix(flag, "--sources") {
 			expected = 0
 		}
 
-		err := command(&output).Run(t.Context(), []string{"rngx", flag, "-e", "base64"})
+		args := append([]string{"rngx", "-e", "base64"}, strings.Fields(flag)...)
+
+		err := command(&output).Run(t.Context(), args)
 		if err != nil || output.Len() != expected {
 			t.Fatalf("%s: %d bytes, %v", flag, output.Len(), err)
 		}
@@ -34,7 +36,7 @@ func TestDiagnostics(t *testing.T) {
 		return
 	}
 
-	modes := map[string]string{"--sources": "Probe only:", "--verbose": "Success:"}
+	modes := map[string]string{"--sources": "Probe only:", "--sources --verbose": "Probe only:", "--verbose": "Success:"}
 
 	for option, status := range modes {
 		var diagnostics bytes.Buffer
@@ -55,10 +57,16 @@ func TestDiagnostics(t *testing.T) {
 
 		fields := []string{status}
 
-		if option == "--sources" {
+		if strings.HasPrefix(option, "--sources") {
 			fields = append(fields, "Source", "Health", "Assurance", "Physical mode", "CPU, memory and scheduling", "eligible for physical mode")
+
+			if option == "--sources --verbose" {
+				fields = append(fields, "Dependency group:", "Acquisition:", "Provenance:")
+			} else if strings.Contains(text, "Dependency group:") {
+				t.Fatal("extended inventory in compact output")
+			}
 		} else {
-			fields = append(fields, "Secure generation: 32 B, base64", "OS seed: 48 B", "entropy unverified", "Local contributors:", "32 B before encoding, 44 B written to stdout")
+			fields = append(fields, "Secure generation: 32 B, base64", "OS seed: 48 B", "entropy unverified", "Local contributors:", "Source checks:", "Hardware acquired:", "local collected:", "32 B before encoding, 44 B written to stdout")
 		}
 
 		if strings.Contains(text, "=") || strings.Contains(text, "Minimum output assurance") {
@@ -70,6 +78,77 @@ func TestDiagnostics(t *testing.T) {
 				t.Errorf("%s missing %s on stderr", option, field)
 			}
 		}
+	}
+}
+
+func TestDiscoveryOrderDiagnostics(t *testing.T) {
+	sources := []provider.Source{
+		{Name: "private-a/temp1_input", Kind: provider.Observation, Group: "telemetry:private", Origin: "private", Evidence: "private"},
+		{Name: "private-b/temp2_input", Kind: provider.Observation, Group: "telemetry:private"},
+		{Name: "rdseed", Kind: provider.Physical, Group: "cpu-rng", Origin: provider.NativeSeed, Evidence: "E183:related/r32-only", Exclusion: "private"},
+	}
+
+	first := provider.Status{Source: sources[0], Err: provider.ErrInactive}
+	second := provider.Status{Source: sources[1], FreshBytes: 16, Samples: 1}
+	hardware := provider.Status{Source: sources[2], Err: provider.ErrQuarantined, Samples: 64, Duration: 12 * time.Millisecond}
+
+	var (
+		inventory  diagnostics
+		generation diagnostics
+	)
+
+	inventory.prepare(sources, true)
+	inventory.report(first)
+	inventory.report(second)
+	inventory.report(hardware)
+
+	var output bytes.Buffer
+
+	inventory.inventory(&output, nil)
+
+	text := strings.Join(strings.Fields(output.String()), " ")
+	if strings.Contains(text, "private") || strings.Count(text, "Dependency group: telemetry.001") != 2 {
+		t.Fatal(text)
+	}
+
+	fields := []string{"Temperature 001 Inactive", "Temperature 002 Passed", "Acquisition: 12ms", "No - unverified hardware", string(provider.NativeSeed), "E183:related/r32-only"}
+
+	for _, field := range fields {
+		if !strings.Contains(text, field) {
+			t.Fatalf("missing %q: %s", field, text)
+		}
+	}
+
+	generation.prepare(sources, false)
+	generation.consume(second, 16)
+	generation.report(second)
+	generation.report(hardware)
+	generation.report(first)
+	generation.ConsumedBytes = 16
+
+	output.Reset()
+
+	generation.generation(&output, false, 32, "raw", nil)
+
+	text = output.String()
+	if strings.Contains(text, "Temperature 001") || !strings.Contains(text, "Temperature 002") || !strings.Contains(text, "1 accepted, 2 rejected. Hardware acquired: 64 B, local collected: 16 B") {
+		t.Fatal(text)
+	}
+
+	first.Err = nil
+	first.FreshBytes = 24
+
+	generation.consume(first, 24)
+	generation.report(first)
+	generation.ConsumedBytes += 24
+
+	output.Reset()
+
+	generation.generation(&output, false, 32, "raw", nil)
+
+	text = strings.Join(strings.Fields(output.String()), " ")
+	if !strings.Contains(text, "Temperature 001 1 24") || !strings.Contains(text, "Temperature 002 1 16") {
+		t.Fatal(text)
 	}
 }
 

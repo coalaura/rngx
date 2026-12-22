@@ -34,45 +34,56 @@ type assessmentReport struct {
 	Floor         int           `json:"comparison_floor"`
 	HardwareBytes int           `json:"hardware_bytes_per_window"`
 	HardwareBin   time.Duration `json:"hardware_bin_ns"`
+	SharedBin     time.Duration `json:"shared_bin_ns"`
 	SensorLimit   int           `json:"sensor_sample_limit"`
 	SensorBudget  time.Duration `json:"sensor_extension_ns"`
 	Trials        []summary     `json:"trials"`
 }
 
 type summary struct {
-	Start       int            `json:"start"`
-	Window      int            `json:"window"`
-	Source      string         `json:"source"`
-	Family      string         `json:"family"`
-	Kind        Kind           `json:"kind"`
-	Assurance   Assurance      `json:"assurance"`
-	Candidate   bool           `json:"physical_candidate"`
-	Eligible    bool           `json:"physical_eligible"`
-	Exclusion   string         `json:"exclusion,omitempty"`
-	Evidence    string         `json:"evidence,omitempty"`
-	Planned     int            `json:"planned"`
-	Samples     int            `json:"samples"`
-	Truncated   bool           `json:"truncated"`
-	Attempts    int            `json:"attempts"`
-	Rejected    int            `json:"rejected"`
-	Reasons     map[string]int `json:"reasons,omitempty"`
-	Latency     time.Duration  `json:"collection_ns"`
-	ReadTime    time.Duration  `json:"hardware_read_ns,omitempty"`
-	Rate        float64        `json:"symbols_per_second"`
-	Deviation   *float64       `json:"sample_sd"`
-	Marginal    *float64       `json:"marginal_bits"`
-	IID         *float64       `json:"iid_only_lower99"`
-	Unavailable string         `json:"iid_unavailable,omitempty"`
-	LongestRun  int            `json:"longest_run"`
-	Lag         *float64       `json:"lag1_r"`
-	Period      int            `json:"peak_lag"`
-	Agreement   float64        `json:"peak_match"`
-	Prediction  *float64       `json:"online_transition_hit_rate"`
-	Restart     comparison     `json:"previous_start"`
-	Peers       int            `json:"peers"`
-	Comparable  int            `json:"comparable"`
-	Strongest   *comparison    `json:"strongest,omitempty"`
-	Hardware    []comparison   `json:"hardware_pairs,omitempty"`
+	Start       int                  `json:"start"`
+	Window      int                  `json:"window"`
+	Source      string               `json:"source"`
+	Family      string               `json:"family"`
+	Schedule    string               `json:"schedule"`
+	Kind        Kind                 `json:"kind"`
+	Assurance   Assurance            `json:"assurance"`
+	Candidate   bool                 `json:"physical_candidate"`
+	Eligible    bool                 `json:"physical_eligible"`
+	Exclusion   string               `json:"exclusion,omitempty"`
+	Evidence    string               `json:"evidence,omitempty"`
+	Planned     int                  `json:"planned"`
+	Samples     int                  `json:"samples"`
+	Truncated   bool                 `json:"truncated"`
+	Attempts    int                  `json:"attempts"`
+	Rejected    int                  `json:"rejected"`
+	Reasons     map[string]int       `json:"reasons,omitempty"`
+	Latency     time.Duration        `json:"collection_ns"`
+	ReadTime    time.Duration        `json:"hardware_read_ns,omitempty"`
+	Rate        float64              `json:"symbols_per_second"`
+	Deviation   *float64             `json:"sample_sd"`
+	Marginal    *float64             `json:"marginal_bits"`
+	IID         *float64             `json:"iid_only_lower99"`
+	Unavailable string               `json:"iid_unavailable,omitempty"`
+	LongestRun  int                  `json:"longest_run"`
+	Lag         *float64             `json:"lag1_r"`
+	Period      int                  `json:"peak_lag"`
+	Agreement   float64              `json:"peak_match"`
+	Prediction  *float64             `json:"online_transition_hit_rate"`
+	Restart     comparison           `json:"previous_start"`
+	Peers       int                  `json:"peers"`
+	Comparable  int                  `json:"comparable"`
+	Coverage    map[string]*coverage `json:"coverage,omitempty"`
+	Strongest   *comparison          `json:"strongest,omitempty"`
+	Hardware    []comparison         `json:"hardware_pairs,omitempty"`
+}
+
+type coverage struct {
+	Peers      int            `json:"peers"`
+	Comparable int            `json:"comparable"`
+	Bin        time.Duration  `json:"bin_ns"`
+	MaxOverlap int            `json:"max_overlap"`
+	Reasons    map[string]int `json:"unavailable,omitempty"`
 }
 
 type comparison struct {
@@ -100,10 +111,10 @@ func (row *summary) compare(trial, peer *rawSeries, name string) {
 	width := 10 * time.Microsecond
 	hardware := trial.Planned > 0 && peer.Planned > 0
 
-	if trial.Planned > 0 || peer.Planned > 0 {
+	if hardware {
 		width = hardwareBin
-	} else if strings.HasPrefix(trial.Method, "sensor") || strings.HasPrefix(peer.Method, "sensor") {
-		width = time.Millisecond
+	} else if trial.Schedule != "timing" || peer.Schedule != "timing" {
+		width = sharedBin
 	}
 
 	score, overlap := alignedCorrelation(trial, peer, width)
@@ -113,15 +124,44 @@ func (row *summary) compare(trial, peer *rawSeries, name string) {
 
 	row.Peers++
 
+	if row.Coverage == nil {
+		row.Coverage = make(map[string]*coverage, 4)
+	}
+
+	group := row.Coverage[peer.Schedule]
+	if group == nil {
+		group = &coverage{Bin: width}
+		row.Coverage[peer.Schedule] = group
+	}
+
+	group.Peers++
+	group.MaxOverlap = max(group.MaxOverlap, overlap)
+
 	if hardware {
 		row.Hardware = append(row.Hardware, pair)
 	}
 
 	if pair.Correlation == nil {
+		if group.Reasons == nil {
+			group.Reasons = make(map[string]int)
+		}
+
+		reason := pair.Reason
+
+		switch {
+		case len(trial.Values) == 0 || len(peer.Values) == 0:
+			reason = "no observations"
+		case min(len(trial.Values), len(peer.Values)) < assessmentFloor:
+			reason = "insufficient samples"
+		}
+
+		group.Reasons[reason]++
+
 		return
 	}
 
 	row.Comparable++
+	group.Comparable++
 
 	if row.Strongest == nil || math.Abs(score) > math.Abs(*row.Strongest.Correlation) {
 		row.Strongest = &pair
@@ -132,7 +172,8 @@ func describe(trial *rawSeries, prior []int64) summary {
 	values := trial.Values
 
 	row := summary{
-		Family:    publicFamily(trial.Group),
+		Family:    PublicFamily(trial.Group),
+		Schedule:  trial.Schedule,
 		Kind:      trial.Kind,
 		Assurance: trial.Assurance,
 		Candidate: trial.Candidate,
@@ -230,19 +271,6 @@ func describe(trial *rawSeries, prior []int64) summary {
 	}
 
 	return row
-}
-
-func publicFamily(group string) string {
-	switch group {
-	case "cpu-rng", "virtual-rng", "tpm", "clock", "cpu-timing", "kernel-hwrng", "soc-rng", "storage", "network":
-		return group
-	}
-
-	if strings.HasPrefix(group, "telemetry:") {
-		return "telemetry"
-	}
-
-	return "other"
 }
 
 func publicName(trial *rawSeries, aliases *Aliases) string {
@@ -347,6 +375,7 @@ func TestRawCollectors(t *testing.T) {
 		Floor:         assessmentFloor,
 		HardwareBytes: hardwareRounds * WindowBytes,
 		HardwareBin:   hardwareBin,
+		SharedBin:     sharedBin,
 		SensorLimit:   sensorLimit,
 		SensorBudget:  sensorBudget,
 	}
@@ -356,8 +385,6 @@ func TestRawCollectors(t *testing.T) {
 		report.Workload = workload
 	}
 
-	var aliases Aliases
-
 	previous := make([]map[string][]int64, assessmentWindows)
 
 	for restart := range assessmentStarts {
@@ -365,11 +392,6 @@ func TestRawCollectors(t *testing.T) {
 
 		for window, series := range windows {
 			current := make(map[string][]int64, len(series))
-			names := make([]string, len(series))
-
-			for index := range series {
-				names[index] = publicName(&series[index], &aliases)
-			}
 
 			for index := range series {
 				trial := &series[index]
@@ -377,13 +399,13 @@ func TestRawCollectors(t *testing.T) {
 				row := describe(trial, previous[window][trial.Name])
 				row.Start = restart + 1
 				row.Window = window + 1
-				row.Source = names[index]
+				row.Source = trial.Alias
 
 				current[trial.Name] = trial.Values
 
 				for other := range series {
 					if other != index {
-						row.compare(trial, &series[other], names[other])
+						row.compare(trial, &series[other], series[other].Alias)
 					}
 				}
 

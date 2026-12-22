@@ -51,7 +51,9 @@ Hardware and device generators
   RDRAND                   Passed         Supplemental  No - generated output
 ```
 
-`--verbose` lists only local sources that contributed. `Assurance` describes the input when used; `Last check` may show a later failure. Secure mode reports OS seed bytes separately. Physical mode reports the minimum assurance across blocks written (`none` before the first byte) and the weakest established input bound across those blocks. Qualified input has an unverified bound.
+`--sources --verbose` adds provenance, hardware evidence where available, dependency groups and acquisition times to the probe. The physical-mode column explains exclusions. Source numbers follow discovery order, including inactive and rejected sources.
+
+During generation, `--verbose` lists only local sources that contributed. `Assurance` describes the input when used; `Last check` may show a later failure. Secure mode reports OS seed bytes separately. Physical mode reports the minimum assurance across blocks written (`none` before the first byte) and the weakest established input bound across those blocks. Qualified input has an unverified bound.
 
 Example `rngx --physical --verbose -n 513` with one contributor (stderr):
 
@@ -63,10 +65,11 @@ Minimum output assurance: Qualified. Input bound: unverified (target: 320 bits).
   RDSEED                        17         2176  Qualified     Passed
 
 Local contributors: 1, consumed: 2176 B, contributor losses: 0
+Source checks: 2 accepted, 0 rejected. Hardware acquired: 4096 B, local collected: 4096 B.
 Success: 513 B before encoding, 513 B written to stdout.
 ```
 
-Each input is one slice per physical digest or one local record per secure seed/reseed. Consumed bytes count only local data fed to SHA3-256, including work before a failed write. Losses count contributors that drop out; in secure mode a source can return at a later reseed. Check the exit status and bytes written to stdout (including encoding and padding) before using output.
+Counts of accepted and rejected checks include repeated checks and policy exclusions. Acquired bytes include discarded hardware reads. Collected bytes include fresh local records, even if unused. Each input is one slice per physical digest or one local record per secure seed/reseed. Consumed bytes count only local data fed to SHA3-256, including work before a failed write. Losses count contributors that drop out; in secure mode a source can return at a later reseed. Check the exit status and bytes written to stdout (including encoding and padding) before using output.
 
 ### False-positive budget
 
@@ -82,34 +85,52 @@ These are model bounds, not measured device failure rates. Secure-mode timing te
 
 ## Empirical assessment
 
-Run from the checkout on each native AMD machine. Use the same revision, Go version, firmware and power profile for a pair. Run once at idle, then change `idle` to `loaded` and repeat while a consistent CPU or I/O workload is running. The label records the condition; it does not start a workload. Keep workload details separately. Windows VBS can expose Hyper-V even on a desktop; preserve that exclusion when interpreting results.
+Run the matching block from the repository root as a regular user. Allow about 3 minutes per run (roughly 6 minutes per pair, plus the first build). Let the machine settle before the idle run. At the prompt, start a repeatable CPU or I/O workload in another terminal and keep it running until the loaded test finishes. `RNGX_WORKLOAD` only labels the report. Record the workload separately and keep the revision, Go version, firmware, power source and power profile fixed for each pair.
 
-Windows desktop (PowerShell):
+AMD Windows desktop (PowerShell):
 
 ```powershell
 $env:RNGX_WORKLOAD = 'idle'
-$env:RNGX_REPORT = Join-Path $PWD "windows-$env:RNGX_WORKLOAD.json"
+$env:RNGX_REPORT = Join-Path $PWD 'amd-windows-desktop-idle.json'
 go test -count=1 -run '^TestRawCollectors$' ./internal/provider
+if ($LASTEXITCODE -ne 0) { throw 'Idle assessment failed' }
+Read-Host 'Start the workload, then press Enter'
+$env:RNGX_WORKLOAD = 'loaded'
+$env:RNGX_REPORT = Join-Path $PWD 'amd-windows-desktop-loaded.json'
+go test -count=1 -run '^TestRawCollectors$' ./internal/provider
+Remove-Item Env:RNGX_WORKLOAD, Env:RNGX_REPORT
 ```
 
-CachyOS laptop (Bash):
+AMD Debian server (Bash):
 
 ```bash
-workload=idle
-RNGX_WORKLOAD="$workload" RNGX_REPORT="$PWD/cachyos-$workload.json" go test -count=1 -run '^TestRawCollectors$' ./internal/provider
+RNGX_WORKLOAD=idle RNGX_REPORT="$PWD/amd-debian-server-idle.json" go test -count=1 -run '^TestRawCollectors$' ./internal/provider &&
+read -rp 'Start the workload, then press Enter: ' &&
+RNGX_WORKLOAD=loaded RNGX_REPORT="$PWD/amd-debian-server-loaded.json" go test -count=1 -run '^TestRawCollectors$' ./internal/provider
 ```
 
-Use absolute report paths because Go runs tests in the package directory. The test-only `rngx-descriptive-v2` JSON contains summaries without raw samples, brand strings, device paths or host labels. Each trial identifies the `family`, `source` and `kind`. Names preserve measurement and lane, for example `telemetry.temperature.001`, `network.001.rx-packets` and `clock.phase-ns`. Lanes of one device share a number within the report. Compare by measurement and lane across files; numbers can change with discovery order.
+AMD CachyOS laptop (Bash):
+
+```bash
+RNGX_WORKLOAD=idle RNGX_REPORT="$PWD/amd-cachyos-laptop-idle.json" go test -count=1 -run '^TestRawCollectors$' ./internal/provider &&
+read -rp 'Start the workload, then press Enter: ' &&
+RNGX_WORKLOAD=loaded RNGX_REPORT="$PWD/amd-cachyos-laptop-loaded.json" go test -count=1 -run '^TestRawCollectors$' ./internal/provider
+```
+
+Check that each test passed and wrote its JSON file in the checkout. Absolute paths matter because Go runs tests in the package directory. Restricted devices and counters can be unavailable; keep those results rather than changing permissions between runs. Windows VBS can expose Hyper-V even on a desktop; preserve that exclusion when interpreting results.
+
+The test-only `rngx-descriptive-v2` JSON contains summaries without raw samples, brand strings, device paths or host labels. Each trial identifies the `family`, `source`, `schedule` and `kind`. Names preserve measurement and lane, for example `telemetry.temperature.001`, `network.001.rx-packets` and `clock.phase-ns`. Lanes of one device share a number. Compare by measurement and lane across files; numbers can change with discovery order.
 
 `physical_candidate` describes the source before collection. `assurance` and `physical_eligible` describe the whole trial, before dependency-group selection. A rejected, empty, incomplete or truncated trial cannot qualify. `exclusion` gives a sanitized reason when ineligible; `reasons` counts acquisition failures. An inactive sensor can still supply observations for analysis.
 
-The harness runs five fresh processes (not power cycles), three windows per process, with a 55 s child deadline and 32 MiB transport cap per start. Each hardware trial plans four 2,048-byte acquisitions. Activity bursts get up to six rounds. Ordinary telemetry probes continue after the initial collection for up to 10 s per window (`sensor_extension_ns`), capped at 64 actual observations per sensor including the initial collection (`sensor_sample_limit`). The assessment respects each sensor's update interval and backoff, even after a change. Slow sensors can still lack coverage. Production retains its 16-poll limit.
+The harness runs five fresh processes (not power cycles), three windows per process, with a 55 s child deadline and 32 MiB transport cap per start. Each window shares a 10 s observation period (`sensor_extension_ns`) across four 2,048-byte hardware acquisitions, up to six activity rounds, 40 timing rounds and up to 64 actual observations per sensor (`sensor_sample_limit`). Sensor update intervals and backoff still apply. Slow sensors can lack coverage. Production retains its 16-poll limit.
 
 Compare idle and loaded within each machine first:
 
 1. Group `trials` by `source`. Count complete windows out of 15, compare `samples` with `planned` (zero means adaptive), `truncated`, `rejected` / `attempts` and `reasons`. Compare median and range of `collection_ns` (cumulative acquisition time) and `symbols_per_second`. Hardware rates use `hardware_read_ns`, excluding test pacing; they measure byte reads, not generator throughput.
 2. Compare longest equal runs, peak match over lags up to 64, lag-1 correlation and `online_transition_hit_rate` (predict each symbol from the last successor of its predecessor, unseen contexts miss). `previous_start` compares same-window prefixes by position. These descriptive indicators can reveal repetition even with similar marginal frequencies.
-3. Check `comparable` / `peers`, `strongest` by absolute Pearson correlation and all `hardware_pairs`, including shared groups. Comparisons use means in occupied bins at actual completion times: 2 ms for pairs involving hardware, otherwise 1 ms for sensor pairs and 10 us for other pairs. Correlation requires variation and at least 32 overlapping bins (32 paired observations for restarts). Missing points are never interpolated. `null` with a reason is not zero correlation. Consider missing coverage, common scheduling and multiple comparisons before interpreting peaks.
+3. Check `coverage` by peer schedule: `comparable` / `peers`, `max_overlap` and `unavailable` counts distinguish missing observations, sparse samples, insufficient overlap and lack of variation. Comparisons use actual observations averaged within occupied bins: 2 ms for hardware pairs, 10 us for timing pairs and 250 ms for all other pairs (`shared_bin_ns`). Correlation requires variation and at least 32 overlapping bins (32 paired observations for restarts). Missing points are never interpolated. `null` with a reason is not zero correlation.
+4. Inspect `strongest` by absolute Pearson correlation and all `hardware_pairs`, including shared groups. Consider missing coverage, common scheduling and multiple comparisons before interpreting peaks.
 
 `marginal_bits` describes observed maximum frequency. `iid_only_lower99` uses a one-sided Hoeffding margin only for complete predetermined trials with no rejection or truncation. It assumes IID, which the harness cannot establish. Neither these observations nor restart comparisons establish a conditional entropy bound, measure rare failure rates or affect production selection.
 

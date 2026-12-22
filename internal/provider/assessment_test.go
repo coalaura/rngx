@@ -2,10 +2,12 @@ package provider
 
 import (
 	"context"
+	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"math"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -22,16 +24,23 @@ const (
 	sensorBudget     = 10 * time.Second
 	hardwareRounds   = 4
 	hardwareBin      = 2 * time.Millisecond
+	sharedBin        = 250 * time.Millisecond
+	timingRounds     = int(sensorBudget / sharedBin)
+	// Leave room for read latency and timer jitter in each 2.5 s acquisition.
+	hardwareSpacing = 38 * hardwareBin
+	activitySpacing = 100 * time.Millisecond
 )
 
 type rawSeries struct {
 	Name      string
+	Alias     string
 	Base      string
 	Kind      Kind
 	Assurance Assurance
 	Candidate bool
 	Exclusion string
 	Method    string
+	Schedule  string
 	Failure   string
 	Planned   int // Zero means no predetermined fixed size.
 	Truncated bool
@@ -301,28 +310,46 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 }
 
 func assessWindow(ctx context.Context, registry *Registry, original []Source) []rawSeries {
+	aliases := NewAliases(original)
 	sources := append([]Source(nil), original...)
 	captures := make([]capture, len(sources))
 
-	var sensors []int
+	var (
+		start    time.Time
+		sensors  []int
+		bursts   []int
+		hardware []int
+		timing   []int
+	)
 
-	start := time.Now()
-	repeat := make([]int, 0, len(sources))
-	hardware := make([]int, 0, len(sources))
+	results := make([]Result, len(sources))
 
 	for index, source := range sources {
-		limit := jitterSamples
+		results[index].Source = source
+		results[index].Err = ErrUnavailable
+		limit := jitterSamples * timingRounds
 
-		if source.Kind != Observation {
-			limit = hardwareRounds * WindowBytes
-		}
-
-		if source.burst != nil {
-			repeat = append(repeat, index)
+		switch {
+		case source.burst != nil:
+			bursts = append(bursts, index)
 			limit = maxPolls * assessmentRounds
-		} else if source.nextPoll != nil {
+
+			sources[index].nextPoll = func() time.Time {
+				next := source.nextPoll()
+				if !next.IsZero() && time.Until(next) < activitySpacing {
+					return time.Now().Add(activitySpacing)
+				}
+
+				return next
+			}
+		case source.nextPoll != nil:
 			sensors = append(sensors, index)
 			limit = sensorLimit
+		case source.Kind != Observation:
+			hardware = append(hardware, index)
+			limit = hardwareRounds * WindowBytes
+		default:
+			timing = append(timing, index)
 		}
 
 		tap := &captures[index]
@@ -331,7 +358,6 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 		// Adaptive observation buffers are limits, never sampling plans.
 		if source.Kind != Observation && source.Read != nil && source.nextPoll == nil && source.burst == nil {
 			tap.planned = hardwareRounds * WindowBytes
-			hardware = append(hardware, index)
 		}
 
 		if len(source.lanes) > 0 {
@@ -343,8 +369,21 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 		}
 
 		if source.Kind == Observation {
+			if source.observe == nil {
+				continue
+			}
+
 			sources[index].observe = func(ctx context.Context, result *Result) error {
+				// Check the first poll of a new window under registry ownership too.
+				if source.burst == nil && source.nextPoll != nil && time.Now().Before(source.nextPoll()) {
+					return ErrInactive
+				}
+
 				result.trace = func(first int64, rest []byte) {
+					if ctx.Err() != nil {
+						return
+					}
+
 					elapsed := time.Since(start)
 
 					if !result.traceAt.IsZero() {
@@ -376,7 +415,7 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 			sources[index].Read = func(ctx context.Context, batch *Batch) error {
 				// Aim for the same occupied bins, but always use actual
 				// completion times. Never invent points for missed slots.
-				next := start.Add(time.Since(start).Truncate(hardwareBin) + hardwareBin)
+				next := start.Add(time.Since(start).Truncate(hardwareSpacing) + hardwareSpacing)
 
 				select {
 				case <-time.After(time.Until(next)):
@@ -389,7 +428,7 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 				completed := time.Now()
 				tap.readTime.Add(int64(completed.Sub(before)))
 
-				if err == nil {
+				if err == nil && ctx.Err() == nil {
 					elapsed := completed.Sub(start)
 
 					for _, value := range batch {
@@ -402,66 +441,60 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 		}
 	}
 
-	if len(repeat) > 0 {
-		// Keep the ordinary polling scheduler awake for a bounded trial.
-		wait := func(ctx context.Context, _ *Result) error {
-			select {
-			case <-time.After(100 * time.Millisecond):
-			case <-ctx.Done():
+	// Each loop owns disjoint result and capture slots. All acquisitions still
+	// go through the same bounded registry, including late or blocked reads.
+	start = time.Now()
+
+	ctx, cancel := context.WithDeadline(ctx, start.Add(sensorBudget))
+	defer cancel()
+
+	var schedules sync.WaitGroup
+
+	run := func(indices []int, rounds int, offset time.Duration) {
+		if len(indices) == 0 {
+			return
+		}
+
+		schedules.Go(func() {
+			polls := make([]Source, 0, len(indices)+1)
+
+			for _, index := range indices {
+				polls = append(polls, sources[index])
 			}
 
-			return ErrInactive
-		}
+			if polls[0].burst != nil {
+				polls = append(polls, Source{Name: "test-wait", Kind: Observation, observe: holdActivityRound})
+			}
 
-		sources = append(sources, Source{Name: "test-wait", Kind: Observation, observe: wait})
+			period := sensorBudget / time.Duration(rounds)
+
+			for iteration := range rounds {
+				due := start.Add(time.Duration(iteration)*period + offset)
+
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Until(due)):
+				}
+
+				round := registry.collect(ctx, polls, time.Until(due.Add(period)))
+				Clear(round)
+
+				for position, index := range indices {
+					captures[index].record(&round[position])
+					results[index] = round[position]
+				}
+			}
+		})
 	}
 
-	results := registry.Collect(ctx, sources)
-	Clear(results)
+	run(hardware, hardwareRounds, 0)
+	run(bursts, assessmentRounds, activitySpacing/2)
+	run(timing, timingRounds, sharedBin/2)
 
-	for index := range captures {
-		captures[index].record(&results[index])
-	}
+	pollSensors(ctx, registry, sensors, sources, results, captures)
 
-	indices := make([]int, 0, len(repeat)+len(hardware))
-	polls := make([]Source, 0, cap(indices)+1)
-
-	for iteration := 1; iteration < max(assessmentRounds, hardwareRounds) && ctx.Err() == nil; iteration++ {
-		indices = indices[:0]
-		polls = polls[:0]
-
-		if iteration < hardwareRounds {
-			indices = append(indices, hardware...)
-		}
-
-		if iteration < assessmentRounds {
-			indices = append(indices, repeat...)
-		}
-
-		if len(indices) == 0 {
-			break
-		}
-
-		for _, index := range indices {
-			polls = append(polls, sources[index])
-		}
-
-		if iteration < assessmentRounds && len(repeat) > 0 {
-			polls = append(polls, sources[len(sources)-1])
-		}
-
-		round := registry.Collect(ctx, polls)
-		Clear(round)
-
-		for position, index := range indices {
-			captures[index].record(&round[position])
-			results[index] = round[position]
-		}
-	}
-
-	if len(sensors) > 0 {
-		extendSensors(ctx, registry, sensors, results, captures)
-	}
+	schedules.Wait()
 
 	series := make([]rawSeries, 0, len(captures))
 
@@ -485,16 +518,28 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 		}
 	}
 
+	for index := range series {
+		series[index].Alias = publicName(&series[index], &aliases)
+	}
+
 	return series
+}
+
+// Keep the ordinary burst scheduler awake while the spaced polls run.
+func holdActivityRound(ctx context.Context, _ *Result) error {
+	select {
+	case <-time.After(maxPolls * activitySpacing):
+	case <-ctx.Done():
+	}
+
+	return ErrInactive
 }
 
 // Continue both changed and inactive probes. Only consult mutable device
 // state after a completed poll; a timed-out worker can still own the probe.
-func extendSensors(parent context.Context, registry *Registry, sensors []int, results []Result, captures []capture) {
-	ctx, cancel := context.WithTimeout(parent, sensorBudget)
-	defer cancel()
-
+func pollSensors(ctx context.Context, registry *Registry, sensors []int, sources []Source, results []Result, captures []capture) {
 	deadline, _ := ctx.Deadline()
+	next := make([]time.Time, len(sources))
 
 	indices := make([]int, 0, len(sensors))
 	polls := make([]Source, 0, len(sensors))
@@ -507,26 +552,24 @@ func extendSensors(parent context.Context, registry *Registry, sensors []int, re
 		wake := deadline
 
 		for _, index := range sensors {
-			result := &results[index]
 			tap := &captures[index]
 
-			if result.Err != nil && !errors.Is(result.Err, ErrInactive) || tap.attempts >= sensorLimit || len(tap.stream) >= sensorLimit {
+			if tap.attempts >= sensorLimit || len(tap.stream) >= sensorLimit {
 				continue
 			}
 
-			next := result.Source.nextPoll()
-			if next.IsZero() || !next.Before(wake) {
+			if tap.attempts > 0 && (next[index].IsZero() || !next[index].Before(wake)) {
 				continue
 			}
 
-			if next.After(now) {
-				wake = next
+			if next[index].After(now) {
+				wake = next[index]
 
 				continue
 			}
 
 			// One poll per call, even if a different device blocks.
-			source := result.Source
+			source := sources[index]
 
 			source.nextPoll = func() time.Time {
 				return time.Time{}
@@ -553,11 +596,112 @@ func extendSensors(parent context.Context, registry *Registry, sensors []int, re
 		Clear(round)
 
 		for position, index := range indices {
-			round[position].Source = results[index].Source
+			round[position].Source = sources[index]
 			results[index] = round[position]
 			captures[index].record(&results[index])
+
+			next[index] = time.Time{}
+
+			err := results[index].Err
+			if err == nil || errors.Is(err, ErrInactive) {
+				due := sources[index].nextPoll()
+				if !due.IsZero() && time.Until(due) < sensorBudget/sensorLimit {
+					due = time.Now().Add(sensorBudget / sensorLimit)
+				}
+
+				next[index] = due
+			}
 		}
 	}
+}
+
+func TestCrossFamilyAssessment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls byte
+
+		hardware := Source{Name: "rdseed", Kind: Physical, Group: "cpu-rng", Origin: NativeSeed}
+
+		hardware.Read = func(_ context.Context, batch *Batch) error {
+			calls++
+			*batch = sha512.Sum512([]byte{calls})
+
+			return nil
+		}
+
+		var tick int64
+
+		timing := Source{Name: "execution-jitter", Kind: Observation}
+
+		timing.observe = func(_ context.Context, result *Result) error {
+			tick++
+			result.sample(tick)
+
+			return nil
+		}
+
+		sensor := func(name string, interval time.Duration) Source {
+			var next time.Time
+
+			source := Source{Name: name, Kind: Observation, Group: "telemetry:private"}
+
+			source.nextPoll = func() time.Time {
+				return next
+			}
+
+			source.observe = func(_ context.Context, result *Result) error {
+				if time.Now().Before(next) {
+					t.Error("ignored sensor backoff")
+				}
+
+				next = time.Now().Add(interval)
+				result.trace(next.UnixMilli(), nil)
+
+				return ErrInactive
+			}
+
+			return source
+		}
+
+		missing := Source{Name: "missing", Kind: Observation}
+
+		missing.nextPoll = func() time.Time {
+			return time.Time{}
+		}
+
+		sources := []Source{sensor("temp1_input", time.Second), sensor("temp2_input", sharedBin), hardware, timing, missing}
+		series := assess(t.Context(), sources)
+		fast := &series[1]
+		row := describe(fast, nil)
+
+		for index := range series {
+			if index != 1 {
+				row.compare(fast, &series[index], series[index].Alias)
+			}
+		}
+
+		if fast.Alias != "telemetry.temperature.002" || row.Comparable != 2 || row.Peers != 4 || row.IID != nil {
+			t.Fatal(row)
+		}
+
+		families := []string{"hardware", "timing"}
+
+		for _, family := range families {
+			group := row.Coverage[family]
+			if group == nil || group.Comparable != 1 || group.MaxOverlap != timingRounds || group.Bin != sharedBin {
+				t.Fatal(family, group)
+			}
+		}
+
+		sparse := row.Coverage["sensor"]
+		if sparse.Comparable != 0 || sparse.MaxOverlap != 10 || sparse.Reasons["insufficient samples"] != 1 || sparse.Reasons["no observations"] != 1 {
+			t.Fatal(sparse)
+		}
+
+		fixed := describe(&series[2], nil)
+		if fixed.IID == nil || fixed.Samples != hardwareRounds*WindowBytes || fixed.Attempts != hardwareRounds {
+			t.Fatal(fixed)
+		}
+	})
 }
 
 func TestSensorAssessment(t *testing.T) {
@@ -645,10 +789,18 @@ func (tap *capture) series(name string, result *Result) rawSeries {
 	trial.Candidate = result.Source.PhysicalCandidate()
 	trial.Exclusion = result.Source.ExclusionReason()
 
-	switch result.Source.Evidence {
-	case "unknown", "ambiguous", "ineligible", "E183:related/r32-only", "E293:related/restricted":
-		trial.Evidence = result.Source.Evidence
+	switch {
+	case result.Source.burst != nil:
+		trial.Schedule = "activity"
+	case result.Source.nextPoll != nil:
+		trial.Schedule = "sensor"
+	case trial.Kind == Observation:
+		trial.Schedule = "timing"
+	default:
+		trial.Schedule = "hardware"
 	}
+
+	trial.Evidence = result.Source.EvidenceLabel()
 
 	if tap.planned > 0 {
 		trial.Expected = hardwareRounds
