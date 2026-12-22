@@ -1,8 +1,8 @@
 # rngx
 
-`rngx` is a command-line random byte generator built to produce the highest-quality **true** random numbers entirely locally using your own hardware, without relying on external services.
+`rngx` is a local random byte generator built to draw real, physical randomness directly from your own hardware, applying strict provenance, staging, and health checks rather than blindly trusting any single source.
 
-It discovers and health-checks local hardware RNGs, timing jitter, clocks, and system telemetry, conditioning their output with SHA3-256. By default, it mixes those local inputs with the OS CSPRNG inside an `HMAC_DRBG-SHA-256` (recommended for secrets), or you can pass `--physical` to draw directly from qualified physical hardware seed paths without PRNG expansion. Random bytes are written to stdout (32 raw bytes by default); diagnostics always go to stderr.
+It discovers local hardware RNGs, CPU seed instructions, devices, and system observations, rejects unqualified or unhealthy inputs, and writes random bytes to stdout (32 raw bytes by default; diagnostics always go to stderr). In its default secure mode it seeds `HMAC_DRBG-SHA-256` from the OS CSPRNG mixed with SHA3-256-conditioned local inputs; with `--physical` it writes SHA3-256 digests directly from qualified physical hardware seed paths with no PRNG expansion.
 
 ## Installation
 
