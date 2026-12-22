@@ -4,6 +4,8 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"runtime"
 	"time"
 )
@@ -16,14 +18,19 @@ type clockPoint struct {
 
 var clockLanes = []string{"phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns"}
 
+var (
+	errUnresolved  = fmt.Errorf("%w: insufficient clock resolution", ErrInactive)
+	errSharedClock = fmt.Errorf("%w: shared rate or within bracket uncertainty", ErrInactive)
+)
+
 // CPU accounting advances only while scheduled, potentially on several
 // CPUs. This is a separate time domain, not an independent oscillator.
 // Wall and monotonic APIs can be two conversions of exactly the same ticks.
 func clockComparison(ctx context.Context, result *Result) error {
 	name, read, cycles := processClock()
-	result.Method = name + " vs monotonic (possibly shared timebase)"
+	result.Method = name + " vs " + timerName + " (possibly shared timebase)"
 
-	origin := time.Now()
+	origin := measurementNow()
 	state := uint64(1)
 
 	var points [cachedSamples + 2]clockPoint
@@ -37,9 +44,9 @@ func clockComparison(ctx context.Context, result *Result) error {
 		state = workload(state)
 		runtime.Gosched()
 
-		start := time.Since(origin).Nanoseconds()
+		start := measurementNow().Sub(origin).Nanoseconds()
 		stamp, err := read()
-		end := time.Since(origin).Nanoseconds()
+		end := measurementNow().Sub(origin).Nanoseconds()
 
 		if err != nil {
 			return err
@@ -54,15 +61,19 @@ func clockComparison(ctx context.Context, result *Result) error {
 }
 
 func compareDomains(result *Result, points []clockPoint, cycles bool, origin time.Time) error {
+	return compareClocks(result, points, cycles, origin, nil)
+}
+
+func compareClocks(result *Result, points []clockPoint, cycles bool, origin time.Time, acquired []time.Time) error {
 	if len(points) < threadSamples+2 || points[0].width < 0 {
-		return ErrInactive
+		return errUnresolved
 	}
 
 	first := points[0]
 	last := points[len(points)-1]
 
 	if first.stamp < 0 || last.stamp <= first.stamp || last.midpoint <= first.midpoint {
-		return ErrInactive
+		return errUnresolved
 	}
 
 	// Process cycles have no fixed conversion to ns. Compare against
@@ -72,6 +83,10 @@ func compareDomains(result *Result, points []clockPoint, cycles bool, origin tim
 	if cycles {
 		scale = float64(last.midpoint-first.midpoint) / float64(last.stamp-first.stamp)
 	}
+
+	// Remove the average frequency offset even for clocks in the same
+	// units. Unequal polling intervals otherwise turn fixed skew into jitter.
+	rate := float64(last.stamp-first.stamp)*scale/float64(last.midpoint-first.midpoint) - 1
 
 	result.Data = make([]byte, 0, (len(points)-2)*32)
 
@@ -92,12 +107,13 @@ func compareDomains(result *Result, points []clockPoint, cycles bool, origin tim
 
 		phase := int64(float64(point.stamp-first.stamp)*scale) - (point.midpoint - first.midpoint)
 		change := phase - prior
+		residual := change - int64(math.Round(rate*float64(point.midpoint-previous.midpoint)))
 		uncertainty := (point.width+previous.width)/2 + 1
 
 		if point.stamp > previous.stamp && point.midpoint > previous.midpoint {
 			resolved++
 
-			if change > uncertainty || change < -uncertainty {
+			if residual > uncertainty || residual < -uncertainty {
 				distinct++
 			}
 		}
@@ -105,18 +121,31 @@ func compareDomains(result *Result, points []clockPoint, cycles bool, origin tim
 		if index > 1 {
 			if result.trace != nil {
 				result.traceAt = origin.Add(time.Duration(point.midpoint))
+
+				if acquired != nil {
+					result.traceAt = acquired[index]
+				}
 			}
 
-			result.sample(phase, change, change-drift, point.width)
+			result.sample(phase, change, residual-drift, point.width)
 		}
 
 		prior = phase
-		drift = change
+		drift = residual
 	}
 
 	_, cutoff := timingLimits(result.Samples)
-	if resolved < result.Samples*3/4 || distinct < result.Samples/8 || dominantDuration(result.Data[16:], 32, cutoff) {
-		return ErrInactive
+
+	if resolved < result.Samples*3/4 {
+		return errUnresolved
+	}
+
+	if distinct < result.Samples/8 {
+		return errSharedClock
+	}
+
+	if dominantDuration(result.Data[16:], 32, cutoff) {
+		return errVariation
 	}
 
 	return nil

@@ -27,6 +27,7 @@ type activity struct {
 	read     func() (counters, error)
 	prior    counters
 	last     time.Time
+	measured time.Time
 	retry    time.Time
 	changed  time.Time
 	interval time.Duration
@@ -34,7 +35,7 @@ type activity struct {
 }
 
 func (probe *activity) source() Source {
-	labels := append([]string{"interval-ns", "fluctuation-ns", "poll-ns"}, probe.labels...)
+	labels := append([]string{"poll-ns", "read-ns"}, probe.labels...)
 
 	return Source{Name: probe.name, Group: probe.group, Kind: Observation, observe: probe.observe, nextPoll: probe.nextPoll, pollKey: probe.device, burst: probe, lanes: labels}
 }
@@ -65,11 +66,24 @@ func (probe *activity) observe(ctx context.Context, result *Result) error {
 	}
 
 	if time.Since(probe.last) < max(probe.backoff, probe.minimum) || time.Now().Before(probe.retry) {
-		return ErrInactive
+		return errBackoff
 	}
 
 	probe.retry = time.Time{}
+
+	var started time.Time
+
+	if result.tracePoll != nil {
+		started = measurementNow()
+	}
+
 	current, err := probe.read()
+
+	result.traceAt = measurementNow()
+	if result.tracePoll != nil {
+		result.Duration = result.traceAt.Sub(started)
+	}
+
 	result.Method = probe.method
 
 	if err != nil {
@@ -89,13 +103,19 @@ func (probe *activity) observe(ctx context.Context, result *Result) error {
 }
 
 func (probe *activity) update(result *Result, current counters, now time.Time) error {
-	previous := probe.last
+	previous := probe.measured
 	prior := probe.prior
 
+	reset := probe.last.IsZero()
 	probe.last = now
 	probe.prior = current
 
-	reset := previous.IsZero() || !now.After(previous)
+	if !result.traceAt.IsZero() {
+		now = result.traceAt
+	}
+
+	probe.measured = now
+	reset = reset || !now.After(previous)
 
 	var delta counters
 
@@ -109,12 +129,24 @@ func (probe *activity) update(result *Result, current counters, now time.Time) e
 		}
 	}
 
-	if reset || !probe.gauge && delta[0]+delta[1] > math.MaxInt64 {
+	reset = reset || !probe.gauge && delta[0]+delta[1] > math.MaxInt64
+
+	if result.tracePoll != nil {
+		values := delta
+
+		if probe.gauge {
+			values = current
+		}
+
+		result.tracePoll(result.traceAt, result.Duration, values, reset)
+	}
+
+	if reset {
 		probe.changed = now
 		probe.interval = 0
 		probe.backoff = activityFloor
 
-		return ErrInactive
+		return errBaseline
 	}
 
 	// Trace idle polls too. Bytes or service time alone do not count as
@@ -126,10 +158,6 @@ func (probe *activity) update(result *Result, current counters, now time.Time) e
 	}
 
 	if !changed {
-		if result.trace != nil {
-			result.trace(0, nil)
-		}
-
 		probe.backoff = min(probe.backoff*2, activityCeiling)
 
 		return ErrInactive
@@ -153,10 +181,6 @@ func (probe *activity) update(result *Result, current counters, now time.Time) e
 	}
 
 	result.sample(int64(interval), int64(fluctuation), int64(now.Sub(previous)), int64(delta[0]), int64(delta[1]), int64(delta[2]), int64(delta[3]))
-
-	if result.trace != nil {
-		result.trace(int64(delta[0]+delta[1]), result.Data[len(result.Data)-7*8:])
-	}
 
 	probe.interval = interval
 	probe.changed = now

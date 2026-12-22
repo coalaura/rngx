@@ -84,8 +84,14 @@ func (source Source) ExclusionReason() string {
 		return "observation"
 	case source.Kind == Generated:
 		return "generated output"
-	case strings.HasPrefix(source.Exclusion, "Hyper-V"):
-		return "Hyper-V detected"
+	case strings.HasPrefix(source.Exclusion, "Hyper-V interface with CreatePartitions"):
+		return "Hyper-V interface with CreatePartitions; VBS state unknown"
+	case strings.HasPrefix(source.Exclusion, "Hyper-V interface"):
+		return "Hyper-V interface; VBS state unknown"
+	case strings.HasPrefix(source.Exclusion, "cannot verify native architecture"):
+		return "native architecture unknown"
+	case strings.HasPrefix(source.Exclusion, "emulated x86-64"):
+		return "emulated x86-64"
 	case source.Group == "virtual-rng":
 		return "virtual or emulated"
 	case strings.HasPrefix(source.Exclusion, "RDSEED not advertised"):

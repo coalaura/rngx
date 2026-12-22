@@ -9,6 +9,33 @@ type identityFixture struct {
 	want      string
 }
 
+func TestHypervisorInterface(t *testing.T) {
+	var privileges uint32
+
+	query := func(leaf uint32) (uint32, uint32, uint32, uint32) {
+		switch leaf {
+		case 0x40000000:
+			return 0x40000003, 0, 0, 0
+		case 0x40000001:
+			return 0x31237648, 0, 0, 0
+		case 0x40000003:
+			return 0, privileges, 0, 0
+		}
+
+		t.Fatal("unexpected leaf")
+
+		return 0, 0, 0, 0
+	}
+
+	guest := hypervisorIdentity(query)
+	privileges = 1
+	host := hypervisorIdentity(query)
+
+	if guest == host || seedExclusion(guest, true, true, false) == "" || seedExclusion(host, true, true, false) == "" {
+		t.Fatal("Hyper-V privileges must not establish physical eligibility")
+	}
+}
+
 func TestCapturedIdentities(t *testing.T) {
 	// Independent lscpu captures (family/model/stepping):
 	// https://github.com/vllm-project/vllm/issues/28460 (26/36/0)
@@ -40,8 +67,16 @@ func TestSeedEvidence(t *testing.T) {
 
 		match := seedEvidence(seedRecords[:], record.vendor, record.signature, brand)
 
-		if record.vendor == "AuthenticAMD" && record.opn != "100-000001569" {
+		if record.vendor == "AuthenticAMD" && record.signature != 0 && record.opn != "100-000001569" {
 			t.Fatal("missing Strix1 ordering part number")
+		}
+
+		if record.signature == 0 {
+			if match != "unknown" || record.brand != "" || record.design == "" || record.publicUse == "" {
+				t.Fatal("invalid documentation-only record", index)
+			}
+
+			continue
 		}
 
 		if match != record.label || record.documented == "" || record.design == "" || record.acquisition == "" || record.conditions == "" || record.certificate == "" || record.publicUse == "" || record.errata == "" {

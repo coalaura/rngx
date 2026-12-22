@@ -3,12 +3,15 @@ package provider
 import (
 	"context"
 	"encoding/gob"
+	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -24,20 +27,43 @@ const (
 // Only these summaries cross the report boundary. No free-form labels,
 // device paths, error strings, sample sequences or acquisition timestamps.
 type assessmentReport struct {
-	Schema        string        `json:"schema"`
-	Target        string        `json:"target"`
-	Go            string        `json:"go"`
-	Workload      string        `json:"workload"`
-	Evidence      string        `json:"registry"`
-	Starts        int           `json:"starts"`
-	Windows       int           `json:"windows_per_start"`
-	Floor         int           `json:"comparison_floor"`
-	HardwareBytes int           `json:"hardware_bytes_per_window"`
-	HardwareBin   time.Duration `json:"hardware_bin_ns"`
-	SharedBin     time.Duration `json:"shared_bin_ns"`
-	SensorLimit   int           `json:"sensor_sample_limit"`
-	SensorBudget  time.Duration `json:"sensor_extension_ns"`
-	Trials        []summary     `json:"trials"`
+	Schema          string        `json:"schema"`
+	Target          string        `json:"target"`
+	Go              string        `json:"go"`
+	Revision        string        `json:"revision,omitempty"`
+	Timer           string        `json:"timer"`
+	Evidence        string        `json:"registry"`
+	Starts          int           `json:"starts"`
+	Windows         int           `json:"windows_per_start"`
+	Floor           int           `json:"comparison_floor"`
+	HardwareBytes   int           `json:"hardware_bytes_per_window"`
+	HardwareBin     time.Duration `json:"hardware_bin_ns"`
+	SharedBin       time.Duration `json:"shared_bin_ns"`
+	SensorLimit     int           `json:"sensor_sample_limit"`
+	SensorBudget    time.Duration `json:"window_ns"`
+	Extension       time.Duration `json:"sensor_extension_ns"`
+	Spacing         time.Duration `json:"hardware_spacing_ns"`
+	ActivitySpacing time.Duration `json:"activity_spacing_ns"`
+	TimingRounds    int           `json:"timing_rounds"`
+	ActivityRounds  int           `json:"activity_rounds"`
+	Collectors      []acquisition `json:"collectors"`
+	Trials          []summary     `json:"trials"`
+}
+
+type acquisition struct {
+	Start     int            `json:"start"`
+	Window    int            `json:"window"`
+	Source    string         `json:"source"`
+	Status    string         `json:"status"`
+	Attempts  int            `json:"attempts"`
+	Accepted  int            `json:"accepted"`
+	Reasons   map[string]int `json:"not_accepted,omitempty"`
+	Details   map[string]int `json:"quarantine_causes,omitempty"`
+	Baselines int            `json:"burst_baselines,omitempty"`
+	Idle      int            `json:"burst_idle_polls,omitempty"`
+	Latency   time.Duration  `json:"collection_ns"`
+	ReadTime  time.Duration  `json:"hardware_read_ns,omitempty"`
+	Method    string         `json:"method,omitempty"`
 }
 
 type summary struct {
@@ -55,12 +81,14 @@ type summary struct {
 	Planned     int                  `json:"planned"`
 	Samples     int                  `json:"samples"`
 	Truncated   bool                 `json:"truncated"`
-	Attempts    int                  `json:"attempts"`
-	Rejected    int                  `json:"rejected"`
-	Reasons     map[string]int       `json:"reasons,omitempty"`
-	Latency     time.Duration        `json:"collection_ns"`
-	ReadTime    time.Duration        `json:"hardware_read_ns,omitempty"`
-	Rate        float64              `json:"symbols_per_second"`
+	Collector   string               `json:"collector"`
+	Role        string               `json:"measurement"`
+	Changes     int                  `json:"changes"`
+	Span        time.Duration        `json:"observed_span_ns"`
+	MinSpacing  time.Duration        `json:"min_poll_spacing_ns,omitempty"`
+	MaxSpacing  time.Duration        `json:"max_poll_spacing_ns,omitempty"`
+	Rate        *float64             `json:"symbols_per_second"`
+	RateReason  string               `json:"rate_unavailable,omitempty"`
 	Deviation   *float64             `json:"sample_sd"`
 	Marginal    *float64             `json:"marginal_bits"`
 	IID         *float64             `json:"iid_only_lower99"`
@@ -87,13 +115,78 @@ type coverage struct {
 }
 
 type comparison struct {
-	Peer        string        `json:"peer,omitempty"`
-	SharedGroup bool          `json:"shared_group,omitempty"`
-	Bin         time.Duration `json:"bin_ns,omitempty"`
-	Count       int           `json:"overlap"`
-	Correlation *float64      `json:"r"`
-	Match       *float64      `json:"match,omitempty"`
-	Reason      string        `json:"unavailable,omitempty"`
+	Peer           string        `json:"peer,omitempty"`
+	SharedGroup    bool          `json:"shared_group,omitempty"`
+	SharedSchedule bool          `json:"shared_schedule,omitempty"`
+	SharedDevice   bool          `json:"shared_device,omitempty"`
+	SharedTimer    bool          `json:"shared_timer_possible,omitempty"`
+	Bin            time.Duration `json:"bin_ns,omitempty"`
+	Count          int           `json:"overlap"`
+	Correlation    *float64      `json:"r"`
+	Match          *float64      `json:"match,omitempty"`
+	Reason         string        `json:"unavailable,omitempty"`
+}
+
+var (
+	assessFlag = flag.Bool("assess", false, "run the native collector assessment")
+	childFlag  = flag.Bool("assess-child", false, "private assessment transport")
+)
+
+func acquisitionOf(trial *rawSeries, start, window int) acquisition {
+	result := acquisition{
+		Start:     start,
+		Window:    window,
+		Source:    trial.Collector,
+		Attempts:  trial.Attempts,
+		Accepted:  trial.Attempts - trial.Rejected,
+		Reasons:   trial.Reasons,
+		Details:   trial.Details,
+		Baselines: trial.Baselines,
+		Idle:      trial.Idle,
+		Latency:   trial.Latency,
+		ReadTime:  trial.ReadTime,
+	}
+
+	switch trial.Method {
+	case "PTP precise", "PTP extended", "PTP bracketed":
+		result.Method = trial.Method
+	}
+
+	switch trial.Base {
+	case "perf:instructions", "perf:branches":
+		result.Method = "user thread events in timed work"
+	case "perf:cache-misses":
+		result.Method = "user thread pointer walk"
+	case "clock-comparison":
+		result.Method = "process accounting vs monotonic time"
+	}
+
+	switch {
+	case trial.Reasons["quarantined"] > 0:
+		result.Status = "quarantined"
+	case result.Accepted > 0:
+		result.Status = "accepted"
+
+		if trial.Rejected > 0 || trial.Truncated || trial.Attempts < trial.Expected {
+			result.Status = "partial"
+		}
+	case trial.Attempts == 0:
+		result.Status = "not attempted"
+	case trial.Reasons["timeout/canceled"]+trial.Reasons["read/check failure"] > 0:
+		result.Status = "failed"
+	case trial.Reasons["unavailable"]+trial.Reasons["counter stopped or multiplexed"] > 0:
+		result.Status = "unavailable"
+	case trial.Reasons["insufficient variation"]+trial.Reasons["shared rate or within bracket uncertainty"]+trial.Reasons["insufficient clock resolution"] > 0:
+		result.Status = "insufficient variation"
+	case trial.Reasons["inactive"] > 0:
+		result.Status = "inactive"
+	case trial.Reasons["baseline"] > 0:
+		result.Status = "baseline"
+	default:
+		result.Status = trial.Failure
+	}
+
+	return result
 }
 
 func (pair *comparison) measure(score float64) {
@@ -108,6 +201,15 @@ func (pair *comparison) measure(score float64) {
 }
 
 func (row *summary) compare(trial, peer *rawSeries, name string) {
+	if trial.Base != "" && trial.Base == peer.Base || trial.Role == "poll spacing" || peer.Role == "poll spacing" {
+		return
+	}
+
+	// Latencies describe the read path, not activity on the device.
+	if (trial.Role == "read latency") != (peer.Role == "read latency") {
+		return
+	}
+
 	width := 10 * time.Microsecond
 	hardware := trial.Planned > 0 && peer.Planned > 0
 
@@ -120,6 +222,10 @@ func (row *summary) compare(trial, peer *rawSeries, name string) {
 	score, overlap := alignedCorrelation(trial, peer, width)
 
 	pair := comparison{Peer: name, SharedGroup: trial.Group != "" && trial.Group == peer.Group, Bin: width, Count: overlap}
+	pair.SharedSchedule = trial.Schedule == peer.Schedule
+	pair.SharedDevice = trial.Device != "" && trial.Device == peer.Device
+	pair.SharedTimer = timerDerived(trial) && timerDerived(peer)
+
 	pair.measure(score)
 
 	row.Peers++
@@ -168,6 +274,15 @@ func (row *summary) compare(trial, peer *rawSeries, name string) {
 	}
 }
 
+func timerDerived(trial *rawSeries) bool {
+	switch trial.Role {
+	case "duration", "read latency", "phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns":
+		return true
+	}
+
+	return trial.Base == "perf:instructions" || trial.Base == "perf:branches"
+}
+
 func describe(trial *rawSeries, prior []int64) summary {
 	values := trial.Values
 
@@ -181,11 +296,8 @@ func describe(trial *rawSeries, prior []int64) summary {
 		Samples:   len(values),
 		Planned:   trial.Planned,
 		Truncated: trial.Truncated,
-		Attempts:  trial.Attempts,
-		Rejected:  trial.Rejected,
-		Reasons:   trial.Reasons,
-		Latency:   trial.Latency,
-		ReadTime:  trial.ReadTime,
+		Collector: trial.Collector,
+		Role:      trial.Role,
 		Evidence:  trial.Evidence,
 	}
 
@@ -199,14 +311,37 @@ func describe(trial *rawSeries, prior []int64) summary {
 		row.Exclusion = "incomplete or rejected trial"
 	}
 
-	duration := trial.Latency
+	if len(trial.Times) >= 2 {
+		row.Span = trial.Times[len(trial.Times)-1] - trial.Times[0]
+
+		if trial.Schedule == "sensor" {
+			row.MinSpacing = row.Span
+
+			for index := 1; index < len(trial.Times); index++ {
+				spacing := trial.Times[index] - trial.Times[index-1]
+				row.MinSpacing = min(row.MinSpacing, spacing)
+				row.MaxSpacing = max(row.MaxSpacing, spacing)
+			}
+		}
+	}
+
+	duration := row.Span
+	count := len(values) - 1
 
 	if trial.Planned > 0 {
 		duration = trial.ReadTime
+		count = len(values)
 	}
 
-	if duration > 0 {
-		row.Rate = float64(len(values)) / duration.Seconds()
+	switch {
+	case count <= 0:
+		row.RateReason = "insufficient observations"
+	case incomplete || trial.Truncated:
+		row.RateReason = "incomplete capture"
+	case duration <= 0 || trial.Unresolved:
+		row.RateReason = "duration below timer resolution"
+	default:
+		row.Rate = new(float64(count) / duration.Seconds())
 	}
 
 	row.Restart.Count = min(len(prior), len(values))
@@ -248,6 +383,7 @@ func describe(trial *rawSeries, prior []int64) summary {
 		if previous == current {
 			run++
 		} else {
+			row.Changes++
 			run = 1
 		}
 
@@ -281,7 +417,7 @@ func publicName(trial *rawSeries, aliases *Aliases) string {
 	lane := strings.TrimPrefix(trial.Name, trial.Base+"/")
 
 	switch lane {
-	case "phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns", "interval-ns", "poll-ns", "poll-total":
+	case "phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns", "read-ns", "poll-ns":
 	case "rx-packets", "tx-packets", "rx-bytes", "tx-bytes", "reads", "writes", "read-ms", "write-ms":
 	case "irq", "softirq", "switches", "forks", "entries", "power", "energy", "kHz", "transitions", "residency-us":
 	case "faults", "major-faults", "involuntary", "cycles", "instructions", "runnable", "interrupt-wakeups", "idle-wakeups", "billed-energy", "serviced-energy":
@@ -298,11 +434,10 @@ func publicName(trial *rawSeries, aliases *Aliases) string {
 func coldStart(t *testing.T) [][]rawSeries {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second+assessmentWindows*sensorBudget)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second+assessmentWindows*(sensorBudget+sensorExtension))
 	defer cancel()
 
-	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRawCollectors$")
-	child.Env = append(os.Environ(), "rngx_RAW_CHILD=1")
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRawCollectors$", "-assess", "-assess-child")
 	child.Stdin = strings.NewReader("capture")
 
 	pipe, err := child.StdoutPipe()
@@ -344,7 +479,7 @@ func captureChild(t *testing.T) {
 	windows := make([][]rawSeries, assessmentWindows)
 
 	for index := range windows {
-		windows[index] = assessWindow(t.Context(), &registry, sources)
+		windows[index] = captureWindow(t.Context(), &registry, sources, sensorExtension, measurementNow)
 	}
 
 	err = gob.NewEncoder(os.Stdout).Encode(windows)
@@ -354,35 +489,46 @@ func captureChild(t *testing.T) {
 }
 
 func TestRawCollectors(t *testing.T) {
-	if testing.Short() {
-		t.Skip("cold starts allocate fresh working sets")
+	if !*assessFlag {
+		t.Skip("requires -args -assess")
 	}
 
-	if os.Getenv("rngx_RAW_CHILD") == "1" {
+	if *childFlag {
 		captureChild(t)
 
 		return
 	}
 
 	report := assessmentReport{
-		Schema:        "rngx-descriptive-v2",
-		Target:        runtime.GOOS + "/" + runtime.GOARCH,
-		Go:            runtime.Version(),
-		Workload:      "unspecified",
-		Evidence:      EvidenceVersion,
-		Starts:        assessmentStarts,
-		Windows:       assessmentWindows,
-		Floor:         assessmentFloor,
-		HardwareBytes: hardwareRounds * WindowBytes,
-		HardwareBin:   hardwareBin,
-		SharedBin:     sharedBin,
-		SensorLimit:   sensorLimit,
-		SensorBudget:  sensorBudget,
+		Schema:          "rngx-descriptive-v3",
+		Target:          runtime.GOOS + "/" + runtime.GOARCH,
+		Go:              runtime.Version(),
+		Timer:           timerName,
+		Evidence:        EvidenceVersion,
+		Starts:          assessmentStarts,
+		Windows:         assessmentWindows,
+		Floor:           assessmentFloor,
+		HardwareBytes:   hardwareRounds * WindowBytes,
+		HardwareBin:     hardwareBin,
+		SharedBin:       sharedBin,
+		SensorLimit:     sensorLimit,
+		SensorBudget:    sensorBudget,
+		Extension:       sensorExtension,
+		Spacing:         hardwareSpacing,
+		ActivitySpacing: activitySpacing,
+		TimingRounds:    timingRounds,
+		ActivityRounds:  assessmentRounds,
 	}
 
-	workload := os.Getenv("RNGX_WORKLOAD")
-	if workload == "idle" || workload == "loaded" {
-		report.Workload = workload
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	output, _ := exec.CommandContext(ctx, "git", "rev-parse", "HEAD").Output()
+	cancel()
+
+	revision := strings.TrimSpace(string(output))
+	_, err := hex.DecodeString(revision)
+
+	if err == nil && (len(revision) == 40 || len(revision) == 64) {
+		report.Revision = revision
 	}
 
 	previous := make([]map[string][]int64, assessmentWindows)
@@ -392,9 +538,14 @@ func TestRawCollectors(t *testing.T) {
 
 		for window, series := range windows {
 			current := make(map[string][]int64, len(series))
+			seen := make(map[string]bool, len(series))
 
 			for index := range series {
 				trial := &series[index]
+				if !seen[trial.Base] {
+					report.Collectors = append(report.Collectors, acquisitionOf(trial, restart+1, window+1))
+					seen[trial.Base] = true
+				}
 
 				row := describe(trial, previous[window][trial.Name])
 				row.Start = restart + 1
@@ -431,13 +582,25 @@ func TestRawCollectors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	path := os.Getenv("RNGX_REPORT")
-	if path != "" {
-		err = os.WriteFile(path, append(data, '\n'), 0o600)
-		if err != nil {
-			t.Fatal(err)
-		}
+	directory, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
+
+	file, err := os.CreateTemp(directory, "rngx-"+runtime.GOOS+"-"+runtime.GOARCH+"-*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = file.Write(append(data, '\n'))
+	closeErr := file.Close()
+
+	if err != nil || closeErr != nil {
+		os.Remove(file.Name())
+		t.Fatal(err, closeErr)
+	}
+
+	t.Logf("Report: %s", file.Name())
 
 	t.Logf("%s: %d starts x %d windows, %d series; IID unverified", report.Schema, report.Starts, report.Windows, len(report.Trials))
 }
@@ -466,7 +629,7 @@ func TestAssessmentReport(t *testing.T) {
 	row.Source = publicName(&trial, &aliases)
 	row.compare(&trial, &trial, publicName(&trial, &aliases))
 
-	if row.IID == nil || row.LongestRun != 64 || *row.Prediction < 0.95 || *row.Restart.Match != 1 || row.Rate != float64(trial.Planned) {
+	if row.IID == nil || row.LongestRun != 64 || *row.Prediction < 0.95 || *row.Restart.Match != 1 || row.Rate == nil || *row.Rate != float64(trial.Planned) {
 		t.Fatal("missing dependency, restart or read rate measurement")
 	}
 
@@ -484,16 +647,23 @@ func TestAssessmentReport(t *testing.T) {
 		t.Fatal("sparse comparison reported")
 	}
 
+	trial.Unresolved = true
+
+	unresolved := describe(&trial, nil)
+	if unresolved.Rate != nil || unresolved.RateReason == "" {
+		t.Fatal("partially unresolved hardware reads must not imply a rate")
+	}
+
 	trial.Rejected++
 	trial.Reasons = map[string]int{rejection(fmt.Errorf("private-machine-id: %w", ErrQuarantined)): 1}
 
 	failed := describe(&trial, nil)
 
-	if failed.IID != nil || failed.Unavailable == "" || failed.Reasons["quarantined"] != 1 {
+	if failed.IID != nil || failed.Unavailable == "" || acquisitionOf(&trial, 1, 1).Status != "quarantined" {
 		t.Fatal("rejected trial not distinguished")
 	}
 
-	report := assessmentReport{Trials: []summary{row, failed}}
+	report := assessmentReport{Trials: []summary{row, failed}, Collectors: []acquisition{acquisitionOf(&trial, 1, 1)}}
 
 	data, err := json.Marshal(report)
 	if err != nil || strings.Contains(string(data), "987654321") || strings.Contains(string(data), "private-machine-id") {
@@ -532,7 +702,7 @@ func TestReportIdentities(t *testing.T) {
 	check("/sys/private-id/temp", "", "telemetry:private-id", "telemetry.temperature.002")
 	check("/sys/private-id/energy_uj", "/energy", "telemetry:private-id", "telemetry.energy.001.energy")
 	check("network:private-id", "/rx-packets", "network", "network.001.rx-packets")
-	check("network:private-id2", "/poll-total", "network", "network.002.poll-total")
+	check("network:private-id2", "/read-ns", "network", "network.002.read-ns")
 	check("network:private-id", "/tx-bytes", "network", "network.001.tx-bytes")
 	check("clock-comparison", "/phase-ns", "clock", "clock.phase-ns")
 	check("clock-comparison", "/private-id", "clock", "other.001")

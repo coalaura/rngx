@@ -22,13 +22,13 @@ type seedRecord struct {
 	label       string
 }
 
-var seedRecords = [...]seedRecord{
-	{
+func amdRecord(design, opn string, signature uint32, brand string) seedRecord {
+	return seedRecord{
 		vendor:      "AuthenticAMD",
-		signature:   0x00b20f40,
-		brand:       "AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M",
-		opn:         "100-000001569",
-		design:      "Strix1 TRNG 2.0-55cc84d4 (PUD 1.3, table 1)",
+		signature:   signature,
+		brand:       brand,
+		opn:         opn,
+		design:      design + " (PUD 1.3, table 1)",
 		conditions:  "0..100 C, -0.3..1.3 V relative to VSS",
 		acquisition: "RDSEED r32, CF=1",
 		documented:  "29 bits per 32-bit output (certificate)",
@@ -36,7 +36,16 @@ var seedRecords = [...]seedRecord{
 		publicUse:   publicBase + "E183_PublicUse.pdf",
 		errata:      "https://www.amd.com/en/resources/product-security/bulletin/amd-sb-7055.html",
 		label:       "E183:related/r32-only",
-	},
+	}
+}
+
+var seedRecords = [...]seedRecord{
+	amdRecord("Strix1 TRNG 2.0-55cc84d4", "100-000001569", 0x00b20f40, "AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M"),
+	// Documentation only: no independently verified CPUID mapping for
+	// Krackan1. E183 does not expose a software identity for the I/O dies.
+	amdRecord("Krackan1 TRNG 2.0-01f56106", "100-000000713", 0, ""),
+	amdRecord("EPYC EIOD2.0 TRNG 2.0-55cc84d4", "", 0, ""),
+	amdRecord("Ryzen RIOD2.0 TRNG 2.0-55cc84d4", "", 0, ""),
 	{
 		vendor:      "GenuineIntel",
 		signature:   0x000806f8,
@@ -53,6 +62,10 @@ var seedRecords = [...]seedRecord{
 }
 
 func seedEvidence(records []seedRecord, vendor string, signature uint32, brand string) string {
+	if signature == 0 || brand == "" {
+		return "unknown"
+	}
+
 	match := "unknown"
 
 	for index := range records {

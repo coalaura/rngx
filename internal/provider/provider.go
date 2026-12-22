@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -59,8 +60,9 @@ type Result struct {
 	Data   []byte
 	timing *timingHistory
 	// Optional synchronous diagnostic tap. The record is borrowed.
-	trace   func(int64, []byte)
-	traceAt time.Time // Acquisition time for observations decoded in batches.
+	trace     func(int64, []byte)
+	traceAt   time.Time // Acquisition time for observations decoded in batches.
+	tracePoll func(time.Time, time.Duration, counters, bool)
 }
 
 type response struct {
@@ -88,6 +90,10 @@ var (
 	ErrUnavailable  = errors.New("unavailable")
 	ErrInactive     = errors.New("insufficient activity")
 	ErrQuarantined  = errors.New("quarantined")
+	errVariation    = fmt.Errorf("%w: insufficient variation", ErrInactive)
+	errBaseline     = fmt.Errorf("%w: baseline", ErrInactive)
+	errBackoff      = fmt.Errorf("%w: poll deferred", ErrInactive)
+	errUnscheduled  = fmt.Errorf("%w: counter stopped or multiplexed", ErrInactive)
 	processRegistry Registry
 	workers         = make(chan struct{}, maxWorkers)
 	discoverOnce    sync.Once
@@ -166,6 +172,7 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 	defer cancel()
 
 	start := time.Now()
+	measured := measurementNow()
 	results := make([]Result, len(sources))
 	replies := make(chan response)
 
@@ -337,7 +344,7 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 			continue
 		}
 
-		result.Duration = time.Since(start)
+		result.Duration = measurementNow().Sub(measured)
 		result.Err = ctx.Err()
 
 		if result.Err == nil {
@@ -410,7 +417,7 @@ func readyPoll(queue []poll, rotation int, active map[string]bool, now time.Time
 }
 
 func (registry *Registry) collectOne(ctx context.Context, state *history, index int, source Source, device string, replies chan<- response) {
-	started := time.Now()
+	started := measurementNow()
 
 	reply := response{index: index, result: Result{Source: source}}
 	result := &reply.result
@@ -439,7 +446,7 @@ func (registry *Registry) collectOne(ctx context.Context, state *history, index 
 		<-workers
 	}
 
-	result.Duration = time.Since(started)
+	result.Duration = measurementNow().Sub(started)
 
 	if result.Err != nil {
 		clear(result.Data)

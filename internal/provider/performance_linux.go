@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"runtime"
+	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -47,10 +49,29 @@ func appendPerformance(sources []Source) []Source {
 
 		unix.Close(fd)
 
+		var probe performanceProbe
+
 		observe := func(ctx context.Context, result *Result) error {
 			err := ctx.Err()
 			if err != nil {
 				return err
+			}
+
+			if !probe.mu.TryLock() {
+				return ErrUnavailable
+			}
+
+			defer probe.mu.Unlock()
+
+			if time.Now().Before(probe.next) {
+				return errBackoff
+			}
+
+			if config == unix.PERF_COUNT_HW_CACHE_MISSES && probe.links == nil {
+				probe.links, err = cycle(ctx, 8<<20, 64)
+				if err != nil {
+					return err
+				}
 			}
 
 			// pid=0, cpu=-1 tracks this task, not the goroutine.
@@ -68,7 +89,7 @@ func appendPerformance(sources []Source) []Source {
 
 			var record [24]byte
 
-			return eventDeltas(ctx, result, func() (uint64, error) {
+			err = probe.measure(ctx, result, config, func() (uint64, error) {
 				count, err := unix.Read(fd, record[:])
 				if err != nil {
 					return 0, err
@@ -76,12 +97,80 @@ func appendPerformance(sources []Source) []Source {
 
 				return parseEvent(record[:count])
 			})
+
+			if errors.Is(err, ErrInactive) {
+				probe.delay = min(max(2*probe.delay, time.Second), time.Minute)
+				probe.next = time.Now().Add(probe.delay)
+			} else if err == nil {
+				probe.delay = 0
+			}
+
+			return err
 		}
 
 		sources = append(sources, Source{Name: "perf:" + name, Group: "cpu-timing", Kind: Observation, observe: observe})
 	}
 
 	return sources
+}
+
+type performanceProbe struct {
+	mu     sync.Mutex
+	next   time.Time
+	delay  time.Duration
+	links  []uint32
+	cursor uint32
+}
+
+func (probe *performanceProbe) measure(ctx context.Context, result *Result, config int, read eventReader) error {
+	// Retired instructions and branches mostly count the loop itself for
+	// fixed work. Measure work completed in a bounded time slice instead.
+	timed := config == unix.PERF_COUNT_HW_INSTRUCTIONS || config == unix.PERF_COUNT_HW_BRANCH_INSTRUCTIONS
+	if timed {
+		result.Method += ", monotonic throughput"
+	}
+
+	state := uint64(1)
+
+	return measureDeltas(ctx, result, cachedSamples, func() (int64, error) {
+		// Exclude bookkeeping, tracing and health checks between samples.
+		before, err := read()
+		if err != nil {
+			return 0, err
+		}
+
+		switch {
+		case timed:
+			start := time.Now()
+
+			for range 256 {
+				state = workload(state)
+
+				if time.Since(start) >= 20*time.Microsecond {
+					break
+				}
+			}
+		case probe.links != nil:
+			for range 512 {
+				probe.cursor = probe.links[probe.cursor]
+			}
+		default:
+			state = workload(state)
+		}
+
+		runtime.KeepAlive(state)
+
+		after, err := read()
+		if err != nil {
+			return 0, err
+		}
+
+		if after < before {
+			return 0, ErrUnavailable
+		}
+
+		return int64(after - before), nil
+	})
 }
 
 func parseEvent(record []byte) (uint64, error) {
@@ -94,7 +183,7 @@ func parseEvent(record []byte) (uint64, error) {
 	running := order.Uint64(record[16:])
 
 	if running == 0 || running != order.Uint64(record[8:]) {
-		return 0, ErrInactive
+		return 0, errUnscheduled
 	}
 
 	return order.Uint64(record), nil

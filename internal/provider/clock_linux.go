@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -34,16 +33,18 @@ func hardwareClock(path string) func(context.Context, *Result) error {
 
 		fd := int(device.Fd())
 
-		result.Method = "PTP precise"
-		result.Data = make([]byte, 0, 16*32)
+		var (
+			points   [threadSamples + 2]clockPoint
+			acquired [len(points)]time.Time
+		)
 
-		for range 16 {
+		result.Method = "PTP precise"
+
+		for index := range points {
 			err = ctx.Err()
 			if err != nil {
 				return err
 			}
-
-			started := time.Now()
 
 			if result.Method == "PTP precise" {
 				stamp, err := unix.IoctlPtpSysOffsetPrecise(fd)
@@ -52,17 +53,17 @@ func hardwareClock(path string) func(context.Context, *Result) error {
 						return errors.New("invalid precise timestamp")
 					}
 
-					result.sample(nanos(stamp.Device), nanos(stamp.Realtime), nanos(stamp.Monoraw), time.Since(started).Nanoseconds())
+					acquired[index] = time.Now()
+					points[index] = clockPoint{midpoint: nanos(stamp.Monoraw), stamp: nanos(stamp.Device)}
 
 					continue
 				}
 
-				if result.Samples > 0 {
+				if index > 0 {
 					return err
 				}
 
 				result.Method = "PTP extended"
-				started = time.Now()
 			}
 
 			if result.Method == "PTP extended" {
@@ -73,12 +74,15 @@ func hardwareClock(path string) func(context.Context, *Result) error {
 						return errors.New("invalid extended timestamp")
 					}
 
-					result.sample(nanos(row[1]), nanos(row[0]), nanos(row[2]), time.Since(started).Nanoseconds())
+					acquired[index] = time.Now()
+					before := nanos(row[0])
+					width := nanos(row[2]) - before
+					points[index] = clockPoint{before + width/2, nanos(row[1]), width}
 
 					continue
 				}
 
-				if result.Samples > 0 {
+				if index > 0 {
 					return err
 				}
 
@@ -100,16 +104,11 @@ func hardwareClock(path string) func(context.Context, *Result) error {
 				return err
 			}
 
-			result.sample(stamp, before, after, after-before)
+			acquired[index] = time.Now()
+			points[index] = clockPoint{before + (after-before)/2, stamp, after - before}
 		}
 
-		for offset := 32; offset < len(result.Data); offset += 32 {
-			if !bytes.Equal(result.Data[:8], result.Data[offset:offset+8]) {
-				return nil
-			}
-		}
-
-		return ErrInactive
+		return compareClocks(result, points[:], false, time.Time{}, acquired[:])
 	}
 }
 

@@ -22,6 +22,7 @@ const (
 	assessmentRounds = 6
 	sensorLimit      = 2 * assessmentFloor
 	sensorBudget     = 10 * time.Second
+	sensorExtension  = 6 * time.Second
 	hardwareRounds   = 4
 	hardwareBin      = 2 * time.Millisecond
 	sharedBin        = 250 * time.Millisecond
@@ -32,28 +33,35 @@ const (
 )
 
 type rawSeries struct {
-	Name      string
-	Alias     string
-	Base      string
-	Kind      Kind
-	Assurance Assurance
-	Candidate bool
-	Exclusion string
-	Method    string
-	Schedule  string
-	Failure   string
-	Planned   int // Zero means no predetermined fixed size.
-	Truncated bool
-	Attempts  int
-	Rejected  int
-	Reasons   map[string]int
-	Latency   time.Duration
-	ReadTime  time.Duration
-	Expected  int
-	Group     string
-	Evidence  string
-	Times     []time.Duration
-	Values    []int64
+	Name       string
+	Alias      string
+	Collector  string
+	Role       string
+	Baselines  int
+	Idle       int
+	Details    map[string]int
+	Unresolved bool
+	Base       string
+	Kind       Kind
+	Assurance  Assurance
+	Candidate  bool
+	Exclusion  string
+	Method     string
+	Schedule   string
+	Failure    string
+	Planned    int // Zero means no predetermined fixed size.
+	Truncated  bool
+	Attempts   int
+	Rejected   int
+	Reasons    map[string]int
+	Latency    time.Duration
+	ReadTime   time.Duration
+	Expected   int
+	Group      string
+	Device     string
+	Evidence   string
+	Times      []time.Duration
+	Values     []int64
 }
 
 type reading struct {
@@ -62,15 +70,19 @@ type reading struct {
 }
 
 type capture struct {
-	planned   int
-	attempts  int
-	rejected  int
-	reasons   map[string]int
-	latency   time.Duration
-	readTime  atomic.Int64
-	stream    chan reading
-	lanes     []capture
-	truncated atomic.Bool
+	planned    int
+	attempts   int
+	rejected   int
+	reasons    map[string]int
+	latency    time.Duration
+	readTime   atomic.Int64
+	unresolved atomic.Bool
+	baselines  atomic.Int32
+	idle       atomic.Int32
+	details    map[string]int
+	stream     chan reading
+	lanes      []capture
+	truncated  atomic.Bool
 }
 
 type pairedStats struct {
@@ -94,15 +106,64 @@ func (tap *capture) record(result *Result) {
 		}
 
 		tap.reasons[rejection(result.Err)]++
+
+		if errors.Is(result.Err, ErrQuarantined) {
+			if tap.details == nil {
+				tap.details = make(map[string]int)
+			}
+
+			tap.details[healthDetail(result.Err)]++
+		}
+	}
+}
+
+func healthDetail(err error) string {
+	for errors.Unwrap(err) != nil {
+		err = errors.Unwrap(err)
 	}
 
-	for index := range tap.lanes {
-		tap.lanes[index].record(result)
+	// Only export known health diagnostics, never arbitrary wrapped errors.
+	if causes, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range causes.Unwrap() {
+			if errors.Is(cause, ErrQuarantined) {
+				continue
+			}
+
+			text := cause.Error()
+
+			switch text {
+			case "replayed observations", "replayed hardware sequence", "periodic hardware data", "hardware repetition or proportion failure", "hardware bit bias", "repeated hardware word", "sustained hardware bit bias", "stuck hardware bit lane", "long-term hardware bit bias", "replayed hardware landmark":
+				return text
+			}
+
+			if errors.Is(cause, errTimer) {
+				switch strings.TrimPrefix(text, errTimer.Error()+": ") {
+				case "negative delta", "continuous repetition or proportion", "constant or linear series", "periodic series":
+					return text
+				}
+
+				return "timer resolution"
+			}
+		}
 	}
+
+	return "health check"
 }
 
 func rejection(err error) string {
 	switch {
+	case errors.Is(err, errBaseline):
+		return "baseline"
+	case errors.Is(err, errBackoff):
+		return "deferred"
+	case errors.Is(err, errUnscheduled):
+		return "counter stopped or multiplexed"
+	case errors.Is(err, errVariation):
+		return "insufficient variation"
+	case errors.Is(err, errSharedClock):
+		return "shared rate or within bracket uncertainty"
+	case errors.Is(err, errUnresolved):
+		return "insufficient clock resolution"
 	case errors.Is(err, ErrInactive):
 		return "inactive"
 	case errors.Is(err, ErrUnavailable):
@@ -310,12 +371,18 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 }
 
 func assessWindow(ctx context.Context, registry *Registry, original []Source) []rawSeries {
+	// Simulated windows must follow synctest's clock, including on Windows.
+	return captureWindow(ctx, registry, original, 0, time.Now)
+}
+
+func captureWindow(ctx context.Context, registry *Registry, original []Source, extension time.Duration, now func() time.Time) []rawSeries {
 	aliases := NewAliases(original)
 	sources := append([]Source(nil), original...)
 	captures := make([]capture, len(sources))
 
 	var (
 		start    time.Time
+		origin   time.Time
 		sensors  []int
 		bursts   []int
 		hardware []int
@@ -373,10 +440,43 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 				continue
 			}
 
+			var previous time.Time
+
 			sources[index].observe = func(ctx context.Context, result *Result) error {
 				// Check the first poll of a new window under registry ownership too.
 				if source.burst == nil && source.nextPoll != nil && time.Now().Before(source.nextPoll()) {
-					return ErrInactive
+					return errBackoff
+				}
+
+				if source.burst != nil {
+					result.tracePoll = func(end time.Time, latency time.Duration, values counters, reset bool) {
+						elapsed := end.Sub(origin)
+
+						if !previous.IsZero() {
+							tap.lanes[0].offer(elapsed, int64(end.Sub(previous)))
+						}
+
+						previous = end
+
+						tap.lanes[1].offer(elapsed, int64(latency))
+
+						if reset && !source.burst.gauge {
+							return
+						}
+
+						for lane := range source.burst.labels {
+							tap.lanes[lane+2].offer(elapsed, int64(values[lane]))
+						}
+					}
+
+					err := source.observe(ctx, result)
+					if errors.Is(err, errBaseline) {
+						tap.baselines.Add(1)
+					} else if errors.Is(err, ErrInactive) && !errors.Is(err, errBackoff) {
+						tap.idle.Add(1)
+					}
+
+					return err
 				}
 
 				result.trace = func(first int64, rest []byte) {
@@ -384,16 +484,10 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 						return
 					}
 
-					elapsed := time.Since(start)
+					elapsed := now().Sub(origin)
 
 					if !result.traceAt.IsZero() {
-						elapsed = result.traceAt.Sub(start)
-					}
-
-					if source.burst != nil {
-						tap.offerBurst(elapsed, first, rest)
-
-						return
+						elapsed = result.traceAt.Sub(origin)
 					}
 
 					if len(tap.lanes) > 0 {
@@ -406,7 +500,7 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 						return
 					}
 
-					tap.offer(elapsed, nativeObservation(result.Method, first, rest))
+					tap.offer(elapsed, first)
 				}
 
 				return source.observe(ctx, result)
@@ -423,13 +517,18 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 					return ctx.Err()
 				}
 
-				before := time.Now()
+				before := now()
 				err := source.Read(ctx, batch)
-				completed := time.Now()
+
+				completed := now()
+				if !completed.After(before) {
+					tap.unresolved.Store(true)
+				}
+
 				tap.readTime.Add(int64(completed.Sub(before)))
 
 				if err == nil && ctx.Err() == nil {
-					elapsed := completed.Sub(start)
+					elapsed := completed.Sub(origin)
 
 					for _, value := range batch {
 						tap.offer(elapsed, int64(value))
@@ -444,6 +543,10 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 	// Each loop owns disjoint result and capture slots. All acquisitions still
 	// go through the same bounded registry, including late or blocked reads.
 	start = time.Now()
+	origin = now()
+
+	sensorCtx, stopSensors := context.WithDeadline(ctx, start.Add(sensorBudget+extension))
+	defer stopSensors()
 
 	ctx, cancel := context.WithDeadline(ctx, start.Add(sensorBudget))
 	defer cancel()
@@ -492,7 +595,7 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 	run(bursts, assessmentRounds, activitySpacing/2)
 	run(timing, timingRounds, sharedBin/2)
 
-	pollSensors(ctx, registry, sensors, sources, results, captures)
+	pollSensors(sensorCtx, registry, sensors, sources, results, captures)
 
 	schedules.Wait()
 
@@ -509,17 +612,40 @@ func assessWindow(ctx context.Context, registry *Registry, original []Source) []
 			continue
 		}
 
-		if result.Source.burst != nil {
-			series = append(series, tap.series(name+"/poll-total", result))
-		}
-
 		for lane, label := range result.Source.lanes {
-			series = append(series, tap.lanes[lane].series(name+"/"+label, result))
+			trial := tap.lanes[lane].series(name+"/"+label, result)
+			trial.Role = label
+
+			if tap.rejected > 0 || tap.attempts < trial.Expected {
+				trial.Assurance = Rejected
+			}
+
+			if result.Source.burst != nil {
+				switch lane {
+				case 0:
+					trial.Role = "poll spacing"
+				case 1:
+					trial.Role = "read latency"
+				default:
+					trial.Role = "counter delta"
+
+					if result.Source.burst.gauge {
+						trial.Role = "device value"
+					}
+				}
+			}
+
+			if lane == 0 {
+				tap.statistics(&trial)
+			}
+
+			series = append(series, trial)
 		}
 	}
 
 	for index := range series {
 		series[index].Alias = publicName(&series[index], &aliases)
+		series[index].Collector = aliases.Name(series[index].Base, series[index].Group)
 	}
 
 	return series
@@ -698,7 +824,7 @@ func TestCrossFamilyAssessment(t *testing.T) {
 		}
 
 		fixed := describe(&series[2], nil)
-		if fixed.IID == nil || fixed.Samples != hardwareRounds*WindowBytes || fixed.Attempts != hardwareRounds {
+		if fixed.IID == nil || fixed.Samples != hardwareRounds*WindowBytes || series[2].Attempts != hardwareRounds {
 			t.Fatal(fixed)
 		}
 	})
@@ -769,20 +895,23 @@ func TestSensorAssessment(t *testing.T) {
 	})
 }
 
-func (tap *capture) offerBurst(elapsed time.Duration, total int64, record []byte) {
-	tap.offer(elapsed, total)
-
-	for lane := range min(len(tap.lanes), len(record)/8) {
-		tap.lanes[lane].offer(elapsed, int64(binary.LittleEndian.Uint64(record[lane*8:])))
-	}
+func (tap *capture) statistics(trial *rawSeries) {
+	trial.Attempts = tap.attempts
+	trial.Rejected = tap.rejected
+	trial.Reasons = tap.reasons
+	trial.Details = tap.details
+	trial.Latency = tap.latency
+	trial.Baselines = int(tap.baselines.Load())
+	trial.Idle = int(tap.idle.Load())
+	trial.ReadTime = time.Duration(tap.readTime.Load())
+	trial.Unresolved = tap.unresolved.Load()
 }
 
 func (tap *capture) series(name string, result *Result) rawSeries {
-	trial := rawSeries{Name: name, Method: result.Method, Attempts: tap.attempts, Rejected: tap.rejected, Planned: tap.planned, Truncated: tap.truncated.Load()}
-	trial.Reasons = tap.reasons
-	trial.Latency = tap.latency
-	trial.ReadTime = time.Duration(tap.readTime.Load())
+	trial := rawSeries{Name: name, Method: result.Method, Planned: tap.planned, Truncated: tap.truncated.Load()}
+	tap.statistics(&trial)
 	trial.Group = result.Source.Group
+	trial.Device = result.Source.pollKey
 	trial.Base = result.Source.Name
 	trial.Kind = result.Source.Kind
 	trial.Assurance = result.Assurance()
@@ -792,12 +921,21 @@ func (tap *capture) series(name string, result *Result) rawSeries {
 	switch {
 	case result.Source.burst != nil:
 		trial.Schedule = "activity"
+		trial.Expected = assessmentRounds
 	case result.Source.nextPoll != nil:
 		trial.Schedule = "sensor"
+		trial.Role = "device value"
 	case trial.Kind == Observation:
 		trial.Schedule = "timing"
+		trial.Expected = timingRounds
+		trial.Role = "duration"
+
+		if strings.HasPrefix(name, "perf:") || name == "process-cycles" {
+			trial.Role = "counter delta"
+		}
 	default:
 		trial.Schedule = "hardware"
+		trial.Role = "byte"
 	}
 
 	trial.Evidence = result.Source.EvidenceLabel()
@@ -835,40 +973,6 @@ func TestBoundedCapture(t *testing.T) {
 	first := <-tap.stream
 	if !tap.truncated.Load() || first.value != 42 || first.elapsed != time.Second {
 		t.Fatal("lost the completed prefix")
-	}
-}
-
-func nativeObservation(method string, first int64, rest []byte) int64 {
-	if len(rest) == 0 {
-		return first // timing delta or parsed sensor reading
-	}
-
-	second := int64(binary.LittleEndian.Uint64(rest))
-
-	if !strings.HasPrefix(method, "PTP ") {
-		return second // relative phase
-	}
-
-	// Device offset relative to the paired system time or bracket midpoint.
-	if method != "PTP precise" {
-		after := int64(binary.LittleEndian.Uint64(rest[8:]))
-		second += (after - second) / 2
-	}
-
-	return first - second
-}
-
-func TestNativeObservation(t *testing.T) {
-	rest := binary.LittleEndian.AppendUint64(nil, 100)
-	rest = binary.LittleEndian.AppendUint64(rest, 110)
-	rest = binary.LittleEndian.AppendUint64(rest, 999)
-
-	if nativeObservation("sensor", -7, nil) != -7 || nativeObservation("phase", 109, rest) != 100 {
-		t.Fatal("wrong native symbol")
-	}
-
-	if nativeObservation("PTP precise", 109, rest) != 9 || nativeObservation("PTP extended", 109, rest) != 4 || nativeObservation("PTP bracketed", 109, rest) != 4 {
-		t.Fatal("wrong clock reference")
 	}
 }
 

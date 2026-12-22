@@ -248,15 +248,14 @@ func TestActivitySeries(t *testing.T) {
 
 		start := time.Now()
 		sources := []Source{probe.source(), {Name: "sibling", Kind: Observation, observe: sibling}}
-		tap := capture{stream: make(chan reading, maxPolls), lanes: make([]capture, 7)}
 
-		for lane := range tap.lanes {
-			tap.lanes[lane].stream = make(chan reading, maxPolls)
-		}
+		var observed []counters
 
 		sources[0].observe = func(ctx context.Context, result *Result) error {
-			result.trace = func(total int64, record []byte) {
-				tap.offerBurst(time.Since(start), total, record)
+			result.tracePoll = func(_ time.Time, _ time.Duration, values counters, reset bool) {
+				if !reset {
+					observed = append(observed, values)
+				}
 			}
 
 			return probe.observe(ctx, result)
@@ -283,20 +282,21 @@ func TestActivitySeries(t *testing.T) {
 			}
 		}
 
-		if len(tap.stream) <= result.Samples {
+		if len(observed) <= result.Samples {
 			t.Fatal("missing idle polls")
 		}
 
-		for lane := range tap.lanes {
-			series := tap.lanes[lane].series("disk", &result)
-			if len(series.Values) != len(expected) {
-				t.Fatal("incomplete event series", series)
+		changes := []uint64{2, 0, 5, 3, 4}
+
+		for poll, value := range observed {
+			var want uint64
+
+			if poll < len(changes) {
+				want = changes[poll]
 			}
 
-			for event, value := range series.Values {
-				if value != expected[event][lane] {
-					t.Fatal("incorrect event capture", series)
-				}
+			if value != (counters{want, 0, 10 * want, 0}) {
+				t.Fatal("incorrect poll capture", observed)
 			}
 		}
 	})

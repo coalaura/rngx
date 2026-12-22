@@ -2,7 +2,6 @@ package provider
 
 import (
 	"encoding/binary"
-	"runtime"
 	"strings"
 
 	"golang.org/x/sys/cpu"
@@ -33,16 +32,7 @@ func appendCPU(sources []Source) []Source {
 	group := "cpu-rng"
 
 	if virtual {
-		_, second, third, fourth := cpuid(0x40000000)
-		host = "hypervisor present; RDSEED provenance unverified"
-
-		if second == 0x7263694d && third == 0x666f736f && fourth == 0x76482074 {
-			host = "Hyper-V interface present; RDSEED provenance unverified"
-
-			if runtime.GOOS == "windows" {
-				host += " (VBS can enable Hyper-V)"
-			}
-		}
+		host = hypervisorIdentity(cpuid)
 	}
 
 	if host != "" {
@@ -79,6 +69,28 @@ func appendCPU(sources []Source) []Source {
 		Source{Name: "rdseed", Group: group, Kind: kind, Origin: origin, Evidence: evidence, Exclusion: reason, Read: instruction(supported && !broken, rdseed)},
 		Source{Name: "rdrand", Group: group, Kind: Generated, Exclusion: "DRBG output", Read: instruction(random, rdrand)},
 	)
+}
+
+// Microsoft TLFS, Feature Discovery and HV_PARTITION_PRIVILEGE_MASK.
+// Hv#1 can also be exposed by other hypervisors. CreatePartitions is a
+// privilege, not proof of a physical root partition or of VBS state.
+func hypervisorIdentity(query func(uint32) (uint32, uint32, uint32, uint32)) string {
+	maximum, _, _, _ := query(0x40000000)
+	if maximum >= 0x40000001 && maximum < 0x40000100 {
+		identity, _, _, _ := query(0x40000001)
+		if identity == 0x31237648 {
+			if maximum >= 0x40000003 {
+				_, privileges, _, _ := query(0x40000003)
+				if privileges&1 != 0 {
+					return "Hyper-V interface with CreatePartitions; VBS state unknown"
+				}
+			}
+
+			return "Hyper-V interface; VBS state unknown"
+		}
+	}
+
+	return "hypervisor present; RDSEED provenance unverified"
 }
 
 func processorBrand() string {

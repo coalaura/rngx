@@ -15,7 +15,10 @@ import (
 )
 
 func appendDevices(sources []Source) []Source {
-	sources = append(sources, hardwareSource(currentDriver()))
+	driver := currentDriver()
+	if driver != "" && driver != "none" {
+		sources = append(sources, hardwareSource(driver))
+	}
 
 	for index := range 4 {
 		suffix := strconv.Itoa(index)
@@ -35,7 +38,7 @@ func appendDevices(sources []Source) []Source {
 
 		_, err = os.Stat(path)
 		if err == nil {
-			sources = append(sources, Source{Name: path, Group: "clock", Kind: Observation, observe: hardwareClock(path)})
+			sources = append(sources, Source{Name: path, Group: "clock", Kind: Observation, lanes: clockLanes, observe: hardwareClock(path)})
 		}
 	}
 
@@ -119,7 +122,7 @@ func hardwareSource(driver string) Source {
 	}
 
 	source.Read = func(ctx context.Context, batch *Batch) error {
-		if !valid() {
+		if driver == "" || driver == "none" || !valid() {
 			return ErrUnavailable
 		}
 

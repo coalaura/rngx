@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	EvidenceVersion = "v1"
+	EvidenceVersion = "v2"
 
 	Validated             Assurance = "Validated"
 	Qualified             Assurance = "Qualified"

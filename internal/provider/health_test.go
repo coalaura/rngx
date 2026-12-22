@@ -625,7 +625,7 @@ func TestCounterResolution(t *testing.T) {
 	}
 
 	err := measureAdaptive(t.Context(), &result, read, memorySamples, work)
-	if err != nil || calls != 1+8*memorySamples || result.Samples != memorySamples {
+	if err != nil || calls != 3+8*memorySamples || result.Samples != memorySamples {
 		t.Fatalf("coarse timer: %d work calls, %v", calls, err)
 	}
 }

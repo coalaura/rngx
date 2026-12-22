@@ -26,6 +26,18 @@ func TestClockDomains(t *testing.T) {
 		t.Fatalf("scaled alias: %v", err)
 	}
 
+	alias := points
+
+	for index := range alias {
+		alias[index].midpoint += int64(index*index%41) * 100
+		alias[index].stamp = 2*alias[index].midpoint + 12345
+	}
+
+	err = compareDomains(new(Result), alias[:], false, origin)
+	if !errors.Is(err, errSharedClock) {
+		t.Fatalf("constant skew with irregular spacing: %v", err)
+	}
+
 	for index := range points {
 		points[index].stamp = points[index].midpoint + int64(index*index%19)*100
 	}

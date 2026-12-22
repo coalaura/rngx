@@ -40,7 +40,7 @@ func (probe *sensor) observe(ctx context.Context, result *Result) error {
 	}
 
 	if time.Since(probe.last) < probe.interval {
-		return ErrInactive
+		return errBackoff
 	}
 
 	return probe.read(result)
@@ -70,6 +70,7 @@ func (probe *sensor) read(result *Result) error {
 	binary.LittleEndian.PutUint64(encoded[:], uint64(value))
 	// Assessment includes baseline and unchanged readings as well.
 	if result.trace != nil {
+		result.traceAt = end
 		result.trace(value, nil)
 	}
 
@@ -84,7 +85,7 @@ func (probe *sensor) read(result *Result) error {
 		probe.changed = end
 		probe.digest = digest
 
-		return ErrInactive
+		return errBaseline
 	}
 
 	// Cached or coarsely quantized readings can change much less often

@@ -8,7 +8,6 @@ import (
 	"math/bits"
 	"runtime"
 	"strconv"
-	"time"
 )
 
 const (
@@ -59,10 +58,10 @@ func defaultSizes() cacheSizes {
 }
 
 func portableCounter() (string, func() uint64) {
-	origin := time.Now()
+	origin := measurementNow()
 
-	return "monotonic ns", func() uint64 {
-		return uint64(time.Since(origin))
+	return timerName, func() uint64 {
+		return uint64(measurementNow().Sub(origin))
 	}
 }
 
@@ -165,16 +164,25 @@ func measureAdaptive(ctx context.Context, result *Result, read func() uint64, co
 		previous = current
 	}
 
-	work()
+	// A cold cache, preemption or peer startup can dominate a single probe.
+	shortest := ^uint64(0)
 
-	end := read()
-	if end < previous {
-		return errTimer
+	for range 3 {
+		start := read()
+		work()
+
+		end := read()
+		if start < previous || end < start {
+			return errTimer
+		}
+
+		shortest = min(shortest, end-start)
+		previous = end
 	}
 
 	repeats := 1
 
-	for repeats < 8 && (end-previous)/spacing < uint64(32/repeats) {
+	for repeats < 8 && shortest/spacing < uint64(32/repeats) {
 		repeats *= 2
 	}
 
@@ -249,8 +257,12 @@ func measureDeltas(ctx context.Context, result *Result, count int, sample func()
 
 		result.sample(delta)
 
-		if delta < 0 || !history.tests.accept(uint64(delta), timerRun, timerMatches) {
-			return errTimer
+		if delta < 0 {
+			return fmt.Errorf("%w: negative delta", errTimer)
+		}
+
+		if !history.tests.accept(uint64(delta), timerRun, timerMatches) {
+			return fmt.Errorf("%w: continuous repetition or proportion", errTimer)
 		}
 
 		concentrated = concentrated || history.tests.run >= runLimit
@@ -274,12 +286,16 @@ func measureDeltas(ctx context.Context, result *Result, count int, sample func()
 		return ErrInactive
 	}
 
-	if linear || periodic(result.Data) {
-		return errTimer
+	if linear {
+		return fmt.Errorf("%w: constant or linear series", errTimer)
+	}
+
+	if periodic(result.Data) {
+		return fmt.Errorf("%w: periodic series", errTimer)
 	}
 
 	if concentrated || active < count/32 || dominantDuration(result.Data, 8, modeLimit) {
-		return ErrInactive
+		return errVariation
 	}
 
 	return nil
