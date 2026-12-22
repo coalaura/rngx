@@ -62,11 +62,13 @@ type rawSeries struct {
 	Evidence   string
 	Times      []time.Duration
 	Values     []int64
+	Intervals  []time.Duration // Acquisition intervals for cumulative activity deltas only.
 }
 
 type reading struct {
-	elapsed time.Duration
-	value   int64
+	elapsed  time.Duration
+	value    int64
+	interval time.Duration
 }
 
 type capture struct {
@@ -180,8 +182,12 @@ func rejection(err error) string {
 }
 
 func (tap *capture) offer(elapsed time.Duration, value int64) {
+	tap.push(reading{elapsed: elapsed, value: value})
+}
+
+func (tap *capture) push(item reading) {
 	select {
-	case tap.stream <- reading{elapsed, value}:
+	case tap.stream <- item:
 	default:
 		tap.truncated.Store(true)
 	}
@@ -449,28 +455,39 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, e
 				}
 
 				if source.burst != nil {
+					var baseline bool
+
 					result.tracePoll = func(end time.Time, latency time.Duration, values counters, reset bool) {
 						elapsed := end.Sub(origin)
-
-						if !previous.IsZero() {
-							tap.lanes[0].offer(elapsed, int64(end.Sub(previous)))
-						}
-
+						start := previous
 						previous = end
+
+						var interval time.Duration
+
+						if !start.IsZero() {
+							interval = end.Sub(start)
+							tap.lanes[0].offer(elapsed, int64(interval))
+						}
 
 						tap.lanes[1].offer(elapsed, int64(latency))
 
-						if reset && !source.burst.gauge {
+						// The probe persists across windows. Only a pair of completed
+						// polls in this window can supply a delta and its denominator.
+						if source.burst.gauge {
+							interval = 0
+						} else if reset || interval <= 0 || interval > elapsed || origin.IsZero() {
+							baseline = true
+
 							return
 						}
 
 						for lane := range source.burst.labels {
-							tap.lanes[lane+2].offer(elapsed, int64(values[lane]))
+							tap.lanes[lane+2].push(reading{elapsed: elapsed, value: int64(values[lane]), interval: interval})
 						}
 					}
 
 					err := source.observe(ctx, result)
-					if errors.Is(err, errBaseline) {
+					if baseline || errors.Is(err, errBaseline) {
 						tap.baselines.Add(1)
 					} else if errors.Is(err, ErrInactive) && !errors.Is(err, errBackoff) {
 						tap.idle.Add(1)
@@ -960,6 +977,14 @@ func (tap *capture) series(name string, result *Result) rawSeries {
 
 		trial.Times[position] = item.elapsed
 		trial.Values[position] = item.value
+
+		if item.interval > 0 {
+			if trial.Intervals == nil {
+				trial.Intervals = make([]time.Duration, len(trial.Values))
+			}
+
+			trial.Intervals[position] = item.interval
+		}
 	}
 
 	return trial
@@ -1004,7 +1029,9 @@ func alignedCorrelation(left, right *rawSeries, width time.Duration) (float64, i
 		first, nextLeft := binMean(left, one, width)
 		second, nextRight := binMean(right, two, width)
 
-		stats.add(first, second)
+		if !math.IsNaN(first) && !math.IsNaN(second) {
+			stats.add(first, second)
+		}
 
 		one = nextLeft
 		two = nextRight
@@ -1013,18 +1040,79 @@ func alignedCorrelation(left, right *rawSeries, width time.Duration) (float64, i
 	return stats.correlation(), stats.count
 }
 
+func (series *rawSeries) activityCounter() bool {
+	return series.Schedule == "activity" && series.Role == "counter delta"
+}
+
 func binMean(series *rawSeries, start int, width time.Duration) (float64, int) {
 	bin := series.Times[start] / width
 	end := start
+	counter := series.activityCounter()
 
-	var total float64
+	var (
+		total    float64
+		duration time.Duration
+	)
 
-	for end < len(series.Times) && series.Times[end]/width == bin {
+	for ; end < len(series.Times) && series.Times[end]/width == bin; end++ {
+		if counter {
+			if end >= len(series.Intervals) || series.Values[end] < 0 {
+				continue
+			}
+
+			interval := series.Intervals[end]
+			if interval <= 0 || interval > series.Times[end] {
+				continue
+			}
+
+			duration += interval
+		}
+
 		total += float64(series.Values[end])
-		end++
+	}
+
+	if counter {
+		// Weight by observed time, assigning each interval only to its
+		// completion bin. Divide before scaling to preserve constant rates.
+		if duration <= 0 {
+			return math.NaN(), end
+		}
+
+		return total / float64(duration) * float64(time.Second), end
 	}
 
 	return total / float64(end-start), end
+}
+
+func TestCounterBinWeighting(t *testing.T) {
+	trial := rawSeries{
+		Schedule:  "activity",
+		Role:      "counter delta",
+		Times:     []time.Duration{50 * time.Millisecond, 200 * time.Millisecond, sharedBin, 2 * sharedBin, 3 * sharedBin},
+		Intervals: []time.Duration{50 * time.Millisecond, 150 * time.Millisecond, 0, -time.Second},
+		Values:    []int64{0, 30, 42, 42, 42},
+	}
+
+	// 50 ms idle and 150 ms at 200/s yield 150/s over the observed time.
+	rate, next := binMean(&trial, 0, sharedBin)
+	if math.Abs(rate-150) > 1e-10 || math.IsNaN(rate) || next != 2 {
+		t.Fatal("incorrect time-weighted rate", rate, next)
+	}
+
+	_, overlap := alignedCorrelation(&trial, &trial, sharedBin)
+	if overlap != 1 {
+		t.Fatal("invalid or missing intervals contributed coverage", overlap)
+	}
+
+	trial.Role = "device value"
+	gauge, _ := binMean(&trial, 0, sharedBin)
+	trial.Schedule = "timing"
+	trial.Role = "counter delta"
+
+	timing, _ := binMean(&trial, 0, sharedBin)
+	if gauge != 15 || timing != 15 {
+		t.Fatal("normalized a non-activity counter or gauge", timing, gauge)
+	}
 }
 
 func TestAlignedCorrelation(t *testing.T) {

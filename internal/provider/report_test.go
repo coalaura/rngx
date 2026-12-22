@@ -99,6 +99,7 @@ type summary struct {
 	Agreement   float64              `json:"peak_match"`
 	Prediction  *float64             `json:"online_transition_hit_rate"`
 	Restart     comparison           `json:"previous_start"`
+	Comparison  string               `json:"comparison_method,omitempty"`
 	Peers       int                  `json:"peers"`
 	Comparable  int                  `json:"comparable"`
 	Coverage    map[string]*coverage `json:"coverage,omitempty"`
@@ -116,6 +117,7 @@ type coverage struct {
 
 type comparison struct {
 	Peer           string        `json:"peer,omitempty"`
+	PeerMethod     string        `json:"peer_method,omitempty"`
 	SharedGroup    bool          `json:"shared_group,omitempty"`
 	SharedSchedule bool          `json:"shared_schedule,omitempty"`
 	SharedDevice   bool          `json:"shared_device,omitempty"`
@@ -200,6 +202,14 @@ func (pair *comparison) measure(score float64) {
 	}
 }
 
+func (trial *rawSeries) comparisonMethod() string {
+	if trial.activityCounter() {
+		return "counter rate (sum of deltas / sum of elapsed seconds per completion bin)"
+	}
+
+	return "bin mean"
+}
+
 func (row *summary) compare(trial, peer *rawSeries, name string) {
 	if trial.Base != "" && trial.Base == peer.Base || trial.Role == "poll spacing" || peer.Role == "poll spacing" {
 		return
@@ -222,12 +232,14 @@ func (row *summary) compare(trial, peer *rawSeries, name string) {
 	score, overlap := alignedCorrelation(trial, peer, width)
 
 	pair := comparison{Peer: name, SharedGroup: trial.Group != "" && trial.Group == peer.Group, Bin: width, Count: overlap}
+	pair.PeerMethod = peer.comparisonMethod()
 	pair.SharedSchedule = trial.Schedule == peer.Schedule
 	pair.SharedDevice = trial.Device != "" && trial.Device == peer.Device
 	pair.SharedTimer = timerDerived(trial) && timerDerived(peer)
 
 	pair.measure(score)
 
+	row.Comparison = trial.comparisonMethod()
 	row.Peers++
 
 	if row.Coverage == nil {
@@ -603,6 +615,77 @@ func TestRawCollectors(t *testing.T) {
 	t.Logf("Report: %s", file.Name())
 
 	t.Logf("%s: %d starts x %d windows, %d series; IID unverified", report.Schema, report.Starts, report.Windows, len(report.Trials))
+}
+
+func TestCounterDependencies(t *testing.T) {
+	// Each poll completes in a different bin. Alternating early and late
+	// completions make the raw deltas track the schedule more than the load.
+	counter := func(name string, rates []int64, phase int) rawSeries {
+		trial := rawSeries{
+			Base:      name,
+			Schedule:  "activity",
+			Role:      "counter delta",
+			Values:    make([]int64, assessmentFloor),
+			Times:     make([]time.Duration, assessmentFloor),
+			Intervals: make([]time.Duration, assessmentFloor),
+		}
+
+		previous := time.Duration(1-phase) * 150 * time.Millisecond
+
+		for index := range trial.Values {
+			end := time.Duration(index+1)*sharedBin + time.Duration((index+phase)%2)*150*time.Millisecond
+			trial.Times[index] = end
+			trial.Intervals[index] = end - previous
+			trial.Values[index] = rates[index%len(rates)] * (end - previous).Milliseconds()
+			previous = end
+		}
+
+		return trial
+	}
+
+	left := counter("left", []int64{9, 11}, 0)
+	independent := counter("independent", []int64{9, 9, 11, 11}, 0)
+	constant := counter("constant", []int64{7}, 0)
+	dependent := counter("dependent", []int64{18, 22}, 1)
+
+	raw := correlation(left.Values, independent.Values)
+	if !(raw > 0.95) {
+		t.Fatal("fixture lacks scheduling correlation", raw)
+	}
+
+	row := describe(&left, nil)
+	row.compare(&left, &independent, independent.Base)
+
+	if row.Strongest == nil || math.Abs(*row.Strongest.Correlation) > 1e-12 {
+		t.Fatal("independent rates should be uncorrelated", row.Strongest)
+	}
+
+	row.compare(&left, &dependent, dependent.Base)
+
+	if row.Strongest.Peer != dependent.Base || math.Abs(*row.Strongest.Correlation-1) > 1e-12 {
+		t.Fatal("missed proportional activity under different schedules", row.Strongest)
+	}
+
+	data, err := json.Marshal(row)
+	if err != nil || !strings.Contains(string(data), `"comparison_method":"counter rate`) || !strings.Contains(string(data), `"peer_method":"counter rate`) {
+		t.Fatal("missing counter comparison method", err, string(data))
+	}
+
+	flat := describe(&constant, nil)
+	flat.compare(&constant, &left, left.Base)
+
+	if flat.Deviation == nil || *flat.Deviation <= 0 || flat.Comparable != 0 || flat.Coverage["activity"].Reasons["no variation"] != 1 {
+		t.Fatal("constant rate must retain raw variation only", flat)
+	}
+
+	dependent.Intervals[0] = 0
+
+	limited := describe(&left, nil)
+	limited.compare(&left, &dependent, dependent.Base)
+
+	if limited.Comparable != 0 || limited.Coverage["activity"].Reasons["insufficient overlap"] != 1 {
+		t.Fatal("missing interval must not satisfy the overlap floor", limited)
+	}
 }
 
 func TestAssessmentReport(t *testing.T) {

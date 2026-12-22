@@ -84,3 +84,67 @@ func TestActivityRounds(t *testing.T) {
 		}
 	})
 }
+
+func TestAssessmentCounterWindows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			registry Registry
+			polls    int
+			latency  time.Duration
+		)
+
+		base := time.Now()
+		probe := activity{name: "active", labels: []string{"count"}}
+		source := probe.source()
+
+		// One count per nanosecond, with variable read latency. Use the
+		// simulated clock for both the acquisition and the window origin.
+		source.observe = func(_ context.Context, result *Result) error {
+			polls++
+
+			latency += 50 * time.Microsecond
+			time.Sleep(latency)
+
+			now := time.Now()
+			result.traceAt = now
+			count := uint64(now.Sub(base))
+
+			switch polls {
+			case 3:
+				count = probe.prior[0] // idle
+			case 4:
+				base = now
+				count = 0 // reset
+			case 6:
+				result.traceAt = time.Time{} // neither adjacent interval is resolved
+			}
+
+			return probe.update(result, counters{count}, now)
+		}
+
+		for window := range 2 {
+			polls = 0
+			series := assessWindow(t.Context(), &registry, []Source{source})
+			lane := series[len(series)-1]
+
+			if len(lane.Values) < assessmentFloor || len(lane.Values) != polls-4 || len(lane.Intervals) != len(lane.Values) {
+				t.Fatalf("window %d: %d polls, %d deltas, %d intervals", window, polls, len(lane.Values), len(lane.Intervals))
+			}
+
+			for index, delta := range lane.Values {
+				interval := lane.Intervals[index]
+				want := int64(interval)
+
+				if index == 1 {
+					want = 0
+				}
+
+				if delta != want || interval <= 0 || interval > lane.Times[index] {
+					t.Fatalf("window %d, sample %d: delta %d over %s at %s", window, index, delta, interval, lane.Times[index])
+				}
+			}
+
+			time.Sleep(24 * time.Hour)
+		}
+	})
+}

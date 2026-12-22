@@ -1,6 +1,8 @@
 # rngx
 
-`rngx` is a command-line random byte generator written in Go. By default it writes 32 raw random bytes to stdout using an OS-seeded `HMAC_DRBG-SHA-256` mixed with conditioned local hardware and system observations. Diagnostics are always written to stderr.
+`rngx` is a command-line random byte generator built to produce the highest-quality **true** random numbers entirely locally using your own hardware, without relying on external services.
+
+It discovers and health-checks local hardware RNGs, timing jitter, clocks, and system telemetry, conditioning their output with SHA3-256. By default, it mixes those local inputs with the OS CSPRNG inside an `HMAC_DRBG-SHA-256` (recommended for secrets), or you can pass `--physical` to draw directly from qualified physical hardware seed paths without PRNG expansion. Random bytes are written to stdout (32 raw bytes by default); diagnostics always go to stderr.
 
 ## Installation
 
