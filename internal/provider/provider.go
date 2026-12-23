@@ -64,9 +64,15 @@ type Result struct {
 	attempted bool
 	timing    *timingHistory
 	// Optional synchronous diagnostic tap. The record is borrowed.
-	trace     func(int64, []byte)
-	traceAt   time.Time // Acquisition time for observations decoded in batches.
-	tracePoll func(time.Time, time.Duration, counters, bool)
+	trace           func(int64, []byte)
+	traceAt         time.Time // Acquisition time for observations decoded in batches.
+	tracePoll       func(time.Time, time.Duration, counters, bool)
+	traceAccepted   []*uint8
+	omitted         uint8
+	technique       string // Stable part of Method, excluding calibration parameters.
+	multiplier      int
+	pollInterval    time.Duration
+	maxPollInterval time.Duration
 }
 
 type response struct {
@@ -384,6 +390,8 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 		if result.Source.burst != nil && result.Data != nil {
 			// The internal budget stops acquisition, not validation of the
 			// receiver-owned series. The caller can still veto acceptance.
+			result.compactChannels()
+
 			result.Err = queue[index].state.finishSeries(caller, result.Data)
 			if result.Err != nil {
 				clear(result.Data)
@@ -415,6 +423,22 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 // Only the receiver owns the accumulated buffer. A cancelled worker can
 // finish late without racing Clear or writing into an accepted series.
 func (result *Result) mergeBurst(next *Result) {
+	if next.Method != "" {
+		if result.technique == "" {
+			result.technique = next.Method
+		} else if result.technique != next.Method {
+			result.technique = "mixed"
+		}
+	}
+
+	if next.pollInterval > 0 {
+		if result.pollInterval == 0 || next.pollInterval < result.pollInterval {
+			result.pollInterval = next.pollInterval
+		}
+
+		result.maxPollInterval = max(result.maxPollInterval, next.pollInterval)
+	}
+
 	result.attempted = next.attempted
 	if errors.Is(next.Err, ErrInactive) && result.Samples > 0 {
 		result.Duration = next.Duration
@@ -424,7 +448,13 @@ func (result *Result) mergeBurst(next *Result) {
 
 	if next.Err != nil {
 		clear(result.Data)
+
+		next.technique = result.technique
+		next.pollInterval = result.pollInterval
+		next.maxPollInterval = result.maxPollInterval
+
 		*result = *next
+		result.traceAccepted = nil
 
 		return
 	}
@@ -434,10 +464,72 @@ func (result *Result) mergeBurst(next *Result) {
 	}
 
 	result.Method = next.Method
+	result.traceAccepted = append(result.traceAccepted, next.traceAccepted...)
 	result.Duration = next.Duration
 	result.Samples += next.Samples
 	result.Data = append(result.Data, next.Data...)
 	clear(next.Data)
+}
+
+// Apply only after the collector's full-record checks, before replay checks.
+// The three burst timing fields stay intact. A trailing mask identifies the
+// retained lanes in shortened records (full records are word aligned).
+func (result *Result) compactChannels() {
+	lanes := len(result.Source.lanes)
+	prefix := 0
+
+	if result.Source.burst != nil {
+		lanes -= 2 // spacing and read latency are diagnostic lanes
+		prefix = 3
+	}
+
+	stride := (prefix + 4) * 8
+	data := result.Data
+
+	if lanes <= 0 || lanes > 4 || result.Samples == 0 || len(data) != result.Samples*stride {
+		return
+	}
+
+	var mask uint8
+
+	for lane := range lanes {
+		offset := (prefix + lane) * 8
+
+		first := binary.LittleEndian.Uint64(data[offset:])
+		if result.Samples == 1 && first != 0 {
+			mask |= 1 << lane
+		}
+
+		for position := offset + stride; position < len(data); position += stride {
+			if binary.LittleEndian.Uint64(data[position:]) != first {
+				mask |= 1 << lane
+
+				break
+			}
+		}
+	}
+
+	if mask == 15 || prefix == 0 && mask == 0 {
+		return
+	}
+
+	output := data[:0]
+
+	for start := 0; start < len(data); start += stride {
+		output = append(output, data[start:start+prefix*8]...)
+
+		for lane := range lanes {
+			if mask&(1<<lane) != 0 {
+				offset := start + (prefix+lane)*8
+				output = append(output, data[offset:offset+8]...)
+			}
+		}
+	}
+
+	result.Data = append(output, mask)
+	result.omitted = ^mask & 15
+
+	clear(data[len(result.Data):])
 }
 
 // Prefer untried channels, then rotate among equally ready retries.

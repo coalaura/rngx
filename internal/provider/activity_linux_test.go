@@ -130,6 +130,36 @@ func TestActivityDiscovery(t *testing.T) {
 	}
 }
 
+func TestStorageTopology(t *testing.T) {
+	root := t.TempDir()
+
+	names := []string{"a", "b", "c", "d"}
+
+	for index, name := range names {
+		block := map[string]string{"dev": "8:" + strconv.Itoa(index), "stat": "1 0 0 3 2 0 0 4 5 6 7", "device/id": "1"}
+
+		if index < 2 {
+			block["holders/md0"] = ""
+		}
+
+		if name == "d" {
+			delete(block, "stat")
+		}
+
+		fixture(t, root+"/"+name, block)
+	}
+
+	err := os.Link(root+"/c/stat", root+"/d/stat")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	probes := discoverActivity(nil, root, false)
+	if len(probes) != 3 || probes[0].device != probes[1].device || probes[0].device == probes[2].device {
+		t.Fatal("expected two shared members, one independent disk and no stat alias")
+	}
+}
+
 func TestActivityTransitions(t *testing.T) {
 	probe := new(activity)
 	result := Result{Source: probe.source()}

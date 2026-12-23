@@ -21,6 +21,8 @@ var clockLanes = []string{"phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns"
 // CPUs. This is a separate time domain, not an independent oscillator.
 // Wall and monotonic APIs can be two conversions of exactly the same ticks.
 func clockComparison(ctx context.Context, result *Result) error {
+	defer beginWorkload()()
+
 	name, read, cycles := processClock()
 	result.Method = name + " vs " + timerName + " (possibly shared timebase)"
 

@@ -43,7 +43,9 @@ type attributeID struct {
 var sensorFamilies = []string{"energy", "power", "in", "curr", "fan", "temp", "voltage", "current", "charge", "capacity"}
 
 func (probe *sensor) observe(ctx context.Context, result *Result) error {
-	result.Method = "sensor change, interval " + probe.interval.String()
+	result.technique = "sensor change"
+	result.pollInterval = probe.interval
+	result.Method = result.technique + ", interval " + probe.interval.String()
 
 	err := ctx.Err()
 	if err != nil {
@@ -103,7 +105,7 @@ func (probe *sensor) read(result *Result) error {
 	// than the advertised rate. Back off until a distinct value appears,
 	// then approach the device floor again on consecutive changes.
 	if digest == probe.digest {
-		ceiling := max(probe.minimum, 250*time.Millisecond)
+		ceiling := max(probe.minimum, 2*time.Second)
 		probe.interval = min(2*probe.interval, ceiling)
 
 		return ErrInactive

@@ -51,6 +51,7 @@ type assessmentReport struct {
 }
 
 type acquisition struct {
+	parameters
 	Start     int            `json:"start"`
 	Window    int            `json:"window"`
 	Source    string         `json:"source"`
@@ -71,44 +72,52 @@ type acquisition struct {
 }
 
 type summary struct {
-	Start       int                  `json:"start"`
-	Window      int                  `json:"window"`
-	Source      string               `json:"source"`
-	Family      string               `json:"family"`
-	Schedule    string               `json:"schedule"`
-	Kind        Kind                 `json:"kind"`
-	Assurance   Assurance            `json:"assurance"`
-	Candidate   bool                 `json:"physical_candidate"`
-	Eligible    bool                 `json:"physical_eligible"`
-	Exclusion   string               `json:"exclusion,omitempty"`
-	Evidence    string               `json:"evidence,omitempty"`
-	Planned     int                  `json:"planned"`
-	Samples     int                  `json:"samples"`
-	Truncated   bool                 `json:"truncated"`
-	Collector   string               `json:"collector"`
-	Role        string               `json:"measurement"`
-	Changes     int                  `json:"changes"`
-	Span        time.Duration        `json:"observed_span_ns"`
-	MinSpacing  time.Duration        `json:"min_poll_spacing_ns,omitempty"`
-	MaxSpacing  time.Duration        `json:"max_poll_spacing_ns,omitempty"`
-	Rate        *float64             `json:"symbols_per_second"`
-	RateReason  string               `json:"rate_unavailable,omitempty"`
-	Deviation   *float64             `json:"sample_sd"`
-	Marginal    *float64             `json:"marginal_bits"`
-	IID         *float64             `json:"iid_only_lower99"`
-	Unavailable string               `json:"iid_unavailable,omitempty"`
-	LongestRun  int                  `json:"longest_run"`
-	Lag         *float64             `json:"lag1_r"`
-	Period      int                  `json:"peak_lag"`
-	Agreement   float64              `json:"peak_match"`
-	Prediction  *float64             `json:"online_transition_hit_rate"`
-	Restart     comparison           `json:"previous_start"`
-	Comparison  string               `json:"comparison_method,omitempty"`
-	Peers       int                  `json:"peers"`
-	Comparable  int                  `json:"comparable"`
-	Coverage    map[string]*coverage `json:"coverage,omitempty"`
-	Strongest   *comparison          `json:"strongest,omitempty"`
-	Hardware    []comparison         `json:"hardware_pairs,omitempty"`
+	Start           int           `json:"start"`
+	Window          int           `json:"window"`
+	Source          string        `json:"source"`
+	Family          string        `json:"family"`
+	Schedule        string        `json:"schedule"`
+	Kind            Kind          `json:"kind"`
+	Assurance       Assurance     `json:"assurance"`
+	Candidate       bool          `json:"physical_candidate"`
+	Eligible        bool          `json:"physical_eligible"`
+	Exclusion       string        `json:"exclusion,omitempty"`
+	Evidence        string        `json:"evidence,omitempty"`
+	Planned         int           `json:"planned"`
+	Samples         int           `json:"samples"`
+	Truncated       bool          `json:"truncated"`
+	Collector       string        `json:"collector"`
+	Role            string        `json:"measurement"`
+	Changes         int           `json:"changes"`
+	Span            time.Duration `json:"observed_span_ns"`
+	MinSpacing      time.Duration `json:"min_poll_spacing_ns,omitempty"`
+	MaxSpacing      time.Duration `json:"max_poll_spacing_ns,omitempty"`
+	Rate            *float64      `json:"symbols_per_second"`
+	RateReason      string        `json:"rate_unavailable,omitempty"`
+	Deviation       *float64      `json:"sample_sd"`
+	Marginal        *float64      `json:"marginal_bits"`
+	IID             *float64      `json:"iid_only_lower99"`
+	Unavailable     string        `json:"iid_unavailable,omitempty"`
+	LongestRun      int           `json:"longest_run"`
+	Lag             *float64      `json:"lag1_r"`
+	Period          int           `json:"peak_lag"`
+	Agreement       float64       `json:"peak_match"`
+	Prediction      *float64      `json:"online_transition_hit_rate"`
+	Restart         comparison    `json:"previous_start"`
+	RestartRate     *comparison   `json:"previous_start_rate_per_second,omitempty"`
+	Channel         string        `json:"channel_state,omitempty"`
+	AcceptedSamples int           `json:"accepted_samples"`
+	Accepted        dependencies  `json:"accepted_dependencies"`
+	dependencies
+}
+
+type dependencies struct {
+	Comparison string               `json:"comparison_method,omitempty"`
+	Peers      int                  `json:"peers"`
+	Comparable int                  `json:"comparable"`
+	Coverage   map[string]*coverage `json:"coverage,omitempty"`
+	Strongest  *comparison          `json:"strongest,omitempty"`
+	Hardware   []comparison         `json:"hardware_pairs,omitempty"`
 }
 
 type coverage struct {
@@ -140,29 +149,53 @@ var (
 
 func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 	result := acquisition{
-		Start:     start,
-		Window:    window,
-		Source:    trial.Collector,
-		Scheduled: trial.Attempts + trial.Deferred,
-		Attempts:  trial.Attempts,
-		Deferred:  trial.Deferred,
-		Accepted:  trial.Attempts - trial.Rejected,
-		Reasons:   trial.Reasons,
-		Details:   trial.Details,
-		Baselines: trial.Baselines,
-		Idle:      trial.Idle,
-		Latency:   trial.Latency,
-		Setup:     trial.Setup,
-		SetupErr:  trial.SetupErr,
-		ReadTime:  trial.ReadTime,
+		parameters: trial.Parameters,
+		Start:      start,
+		Window:     window,
+		Source:     trial.Collector,
+		Scheduled:  trial.Attempts + trial.Deferred,
+		Attempts:   trial.Attempts,
+		Deferred:   trial.Deferred,
+		Accepted:   trial.Attempts - trial.Rejected,
+		Reasons:    trial.Reasons,
+		Details:    trial.Details,
+		Baselines:  trial.Baselines,
+		Idle:       trial.Idle,
+		Latency:    trial.Latency,
+		Setup:      trial.Setup,
+		SetupErr:   trial.SetupErr,
+		ReadTime:   trial.ReadTime,
 	}
 
 	switch trial.Method {
-	case "PTP precise", "PTP extended", "PTP bracketed", "mixed":
+	case "PTP precise", "PTP extended", "PTP bracketed", "mixed", "sensor change", "hardware bytes":
 		result.Method = trial.Method
+	case "block completions and service ms, change intervals ns":
+		result.Method = "block statistics"
+	case "rx/tx packets and bytes, change intervals ns, rtnetlink stats64", "rx/tx packets and bytes, change intervals ns, virtual, rtnetlink stats64":
+		result.Method = "rtnetlink stats64"
+	case "rx/tx packets and bytes, change intervals ns, sysfs", "rx/tx packets and bytes, change intervals ns, virtual, sysfs":
+		result.Method = "network sysfs statistics"
+	case "/proc/stat, interrupt and scheduler deltas":
+		result.Method = "interrupt and scheduler statistics"
+	case "QueryProcessCycleTime", "SystemContextSwitchInformation", "SystemProcessorPerformanceInformation", "CallNtPowerInformation, aggregate MHz and idle states":
+		result.Method = trial.Method
+	case "getrusage, faults and context switches", "GetProcessMemoryInfo", "proc_pid_rusage v4", "proc_pid_rusage v4, energy accounting and wakeups":
+		result.Method = trial.Method
+	default:
+		timer, suffix, _ := strings.Cut(trial.Method, ", ")
+		if timer == "rdtscp" || timer == timerName {
+			switch suffix {
+			case "", "pointer walk", "private allocation", "private first write", "cached executable preadv2 NOWAIT":
+				result.Method = trial.Method
+			case "condition wake and acknowledge", "channel round trip", "channel round trip, locked threads", "contested mutex transfer":
+				result.Method = trial.Method
+			}
+		}
 	}
 
 	switch {
+	case trial.Method == "mixed":
 	case timedPerformance(trial.Base):
 		result.Method = "user thread timed dependent loads"
 	case trial.Base == "perf:cache-misses":
@@ -228,7 +261,7 @@ func (trial *rawSeries) comparisonMethod() string {
 	return "bin mean"
 }
 
-func (row *summary) compare(trial, peer *rawSeries, name string) {
+func (row *dependencies) compare(trial, peer *rawSeries, name string) {
 	if trial.Base != "" && trial.Base == peer.Base || trial.Role == "poll spacing" || peer.Role == "poll spacing" {
 		return
 	}
@@ -313,6 +346,76 @@ func timerDerived(trial *rawSeries) bool {
 	return timedPerformance(trial.Base)
 }
 
+// Filter before binning: even one rejected acquisition can change the
+// mean or elapsed-time denominator of a bin containing accepted data.
+func (trial *rawSeries) acceptedOnly() rawSeries {
+	filtered := *trial
+	count := 0
+
+	for _, accepted := range trial.Accepted {
+		if accepted {
+			count++
+		}
+	}
+
+	if count == len(trial.Values) && count == len(trial.Times) {
+		return filtered
+	}
+
+	filtered.Values = make([]int64, 0, count)
+	filtered.Times = make([]time.Duration, 0, count)
+	filtered.Intervals = nil
+
+	if trial.activityCounter() {
+		filtered.Intervals = make([]time.Duration, count)
+	}
+
+	for index := range min(len(trial.Values), len(trial.Times), len(trial.Accepted)) {
+		if !trial.Accepted[index] {
+			continue
+		}
+
+		if trial.activityCounter() && index < len(trial.Intervals) {
+			filtered.Intervals[len(filtered.Values)] = trial.Intervals[index]
+		}
+
+		filtered.Values = append(filtered.Values, trial.Values[index])
+		filtered.Times = append(filtered.Times, trial.Times[index])
+	}
+
+	return filtered
+}
+
+// Preserve the same prefix positions as previous_start. Missing intervals
+// remove pairs, never shift subsequent observations against the other start.
+func (trial *rawSeries) restartRate(previous *rawSeries) *comparison {
+	if !trial.activityCounter() {
+		return nil
+	}
+
+	var (
+		stats pairedStats
+		pair  comparison
+	)
+
+	if previous != nil && previous.activityCounter() {
+		for index := range min(len(trial.Values), len(previous.Values)) {
+			if !trial.validDelta(index) || !previous.validDelta(index) {
+				continue
+			}
+
+			left := float64(previous.Values[index]) / float64(previous.Intervals[index])
+			right := float64(trial.Values[index]) / float64(trial.Intervals[index])
+			stats.add(left*float64(time.Second), right*float64(time.Second))
+		}
+	}
+
+	pair.Count = stats.count
+	pair.measure(stats.correlation())
+
+	return &pair
+}
+
 func describe(trial *rawSeries, prior []int64) summary {
 	values := trial.Values
 
@@ -381,6 +484,10 @@ func describe(trial *rawSeries, prior []int64) summary {
 		row.Restart.Match = new(agreement(prior, values))
 	}
 
+	if trial.Schedule == "activity" || trial.Schedule == "sensor" || trial.Role != "duration" && trial.Schedule == "timing" {
+		row.Channel = "insufficient samples"
+	}
+
 	if len(values) < 2 {
 		row.Unavailable = "insufficient samples"
 
@@ -424,6 +531,18 @@ func describe(trial *rawSeries, prior []int64) summary {
 	row.Deviation = new(math.Sqrt(stats.varianceLeft / float64(len(values)-1)))
 	row.Period, row.Agreement = strongestPeriod(values)
 	row.Marginal = new(empiricalMinEntropy(values))
+
+	if row.Channel != "" {
+		switch {
+		case row.Changes != 0:
+			row.Channel = "varying"
+		case trial.activityCounter() && values[0] == 0:
+			row.Channel = "inactive"
+		default:
+			row.Channel = "constant"
+		}
+	}
+
 	adjusted, reason := trial.iidMarginalEstimate(*row.Marginal)
 	row.Unavailable = reason
 
@@ -530,7 +649,7 @@ func TestRawCollectors(t *testing.T) {
 	}
 
 	report := assessmentReport{
-		Schema:          "rngx-descriptive-v4",
+		Schema:          "rngx-descriptive-v5",
 		Target:          runtime.GOOS + "/" + runtime.GOARCH,
 		Go:              runtime.Version(),
 		Timer:           timerName,
@@ -561,14 +680,19 @@ func TestRawCollectors(t *testing.T) {
 		report.Revision = revision
 	}
 
-	previous := make([]map[string][]int64, assessmentWindows)
+	previous := make([]map[string]*rawSeries, assessmentWindows)
 
 	for restart := range assessmentStarts {
 		windows := coldStart(t)
 
 		for window, series := range windows {
-			current := make(map[string][]int64, len(series))
+			current := make(map[string]*rawSeries, len(series))
 			seen := make(map[string]bool, len(series))
+			accepted := make([]rawSeries, len(series))
+
+			for index := range series {
+				accepted[index] = series[index].acceptedOnly()
+			}
 
 			for index := range series {
 				trial := &series[index]
@@ -577,24 +701,41 @@ func TestRawCollectors(t *testing.T) {
 					seen[trial.Base] = true
 				}
 
-				row := describe(trial, previous[window][trial.Name])
+				prior := previous[window][trial.Name]
+
+				var prefix []int64
+
+				if prior != nil {
+					prefix = prior.Values
+				}
+
+				row := describe(trial, prefix)
+				row.RestartRate = trial.restartRate(prior)
+				row.AcceptedSamples = len(accepted[index].Values)
 				row.Start = restart + 1
 				row.Window = window + 1
 				row.Source = trial.Alias
 
-				current[trial.Name] = trial.Values
+				current[trial.Name] = trial
 
 				for other := range series {
 					if other != index {
 						row.compare(trial, &series[other], series[other].Alias)
+						row.Accepted.compare(&accepted[index], &accepted[other], series[other].Alias)
 					}
 				}
 
 				report.Trials = append(report.Trials, row)
 			}
 
-			for _, values := range previous[window] {
-				clear(values)
+			for index := range accepted {
+				if len(accepted[index].Values) != len(series[index].Values) {
+					clear(accepted[index].Values)
+				}
+			}
+
+			for _, trial := range previous[window] {
+				clear(trial.Values)
 			}
 
 			previous[window] = current
@@ -602,8 +743,8 @@ func TestRawCollectors(t *testing.T) {
 	}
 
 	for _, window := range previous {
-		for _, values := range window {
-			clear(values)
+		for _, trial := range window {
+			clear(trial.Values)
 		}
 	}
 
@@ -671,7 +812,23 @@ func TestCounterDependencies(t *testing.T) {
 		t.Fatal("fixture lacks scheduling correlation", raw)
 	}
 
-	row := describe(&left, nil)
+	row := describe(&left, independent.Values)
+	rates := left.restartRate(&independent)
+
+	if row.Restart.Correlation == nil || *row.Restart.Correlation != raw || rates.Correlation == nil || math.Abs(*rates.Correlation) > 1e-12 {
+		t.Fatal("restart schedule leaked into normalized rates", row.Restart, rates)
+	}
+
+	rates = left.restartRate(&dependent)
+	if rates.Correlation == nil || math.Abs(*rates.Correlation-1) > 1e-12 {
+		t.Fatal("missed proportional restart rates", rates)
+	}
+
+	rates = left.restartRate(&constant)
+	if rates.Correlation != nil || rates.Reason != "no variation" {
+		t.Fatal("constant restart rate", rates)
+	}
+
 	row.compare(&left, &independent, independent.Base)
 
 	if row.Strongest == nil || math.Abs(*row.Strongest.Correlation) > 1e-12 {
@@ -698,11 +855,65 @@ func TestCounterDependencies(t *testing.T) {
 
 	dependent.Intervals[0] = 0
 
+	rates = left.restartRate(&dependent)
+	if rates.Correlation != nil || rates.Count != assessmentFloor-1 || rates.Reason != "insufficient overlap" {
+		t.Fatal("missing restart interval", rates)
+	}
+
 	limited := describe(&left, nil)
 	limited.compare(&left, &dependent, dependent.Base)
 
 	if limited.Comparable != 0 || limited.Coverage["activity"].Reasons["insufficient overlap"] != 1 {
 		t.Fatal("missing interval must not satisfy the overlap floor", limited)
+	}
+}
+
+func TestAcceptedDependencies(t *testing.T) {
+	left := rawSeries{Base: "left", Schedule: "sensor"}
+	peer := rawSeries{Base: "peer", Schedule: "sensor"}
+
+	for index := range assessmentFloor {
+		// A large common rejected reading in each bin dominates raw means.
+		end := time.Duration(index+1) * sharedBin
+		rejected := int64(index * 100)
+
+		left.Times = append(left.Times, end, end+1)
+		left.Values = append(left.Values, rejected, int64(index%2))
+		left.Accepted = append(left.Accepted, false, true)
+
+		peer.Values = append(peer.Values, int64(index/2%2), rejected)
+		peer.Accepted = append(peer.Accepted, true, false)
+	}
+
+	peer.Times = left.Times
+
+	accepted := left.acceptedOnly()
+	other := peer.acceptedOnly()
+
+	row := describe(&left, nil)
+	row.compare(&left, &peer, peer.Base)
+	row.Accepted.compare(&accepted, &other, peer.Base)
+
+	if row.Strongest == nil || *row.Strongest.Correlation < 0.99 || row.Accepted.Strongest == nil || math.Abs(*row.Accepted.Strongest.Correlation) > 1e-12 {
+		t.Fatal("rejected observations distorted accepted rankings", row.Strongest, row.Accepted.Strongest)
+	}
+}
+
+func TestChannelState(t *testing.T) {
+	trial := rawSeries{Schedule: "activity", Role: "counter delta", Values: []int64{0, 0}}
+	if describe(&trial, nil).Channel != "inactive" {
+		t.Fatal("zero deltas reported as active")
+	}
+
+	trial.Role = "device value"
+	if describe(&trial, nil).Channel != "constant" || trial.restartRate(nil) != nil {
+		t.Fatal("gauge treated as cumulative activity")
+	}
+
+	trial.Values[1]++
+
+	if describe(&trial, nil).Channel != "varying" {
+		t.Fatal("missed channel recovery")
 	}
 }
 
@@ -743,6 +954,45 @@ func TestPerformanceTimerMetadata(t *testing.T) {
 }
 
 func TestAssessmentMethods(t *testing.T) {
+	var calibrated capture
+
+	for speed := range 2 {
+		var ticks uint64
+
+		read := func() uint64 {
+			ticks++
+
+			return ticks
+		}
+
+		work := func() {
+			ticks += uint64(speed * 64)
+		}
+
+		// Constant durations still fail health checks; calibration remains diagnostic.
+		result := Result{attempted: true, Method: timerName}
+		result.Err = measureAdaptive(t.Context(), &result, read, 128, work)
+		calibrated.record(&result)
+	}
+
+	timing := calibrated.series("timing", new(Result))
+
+	measurement := acquisitionOf(&timing, 1, 1)
+	if measurement.Method != timerName || measurement.MinMultiplier != 1 || measurement.MaxMultiplier != 8 || measurement.Accepted != 0 {
+		t.Fatal(measurement)
+	}
+
+	var adaptive capture
+
+	adaptive.record(&Result{attempted: true, Method: "private 50ms", technique: "sensor change", pollInterval: 50 * time.Millisecond})
+	adaptive.record(&Result{attempted: true, Method: "private 2s", technique: "sensor change", pollInterval: 2 * time.Second, Err: ErrInactive})
+	sensor := adaptive.series("sensor", new(Result))
+
+	reading := acquisitionOf(&sensor, 1, 1)
+	if reading.Method != "sensor change" || reading.MinInterval != 50*time.Millisecond || reading.MaxInterval != 2*time.Second {
+		t.Fatal(reading)
+	}
+
 	var tap capture
 
 	deferred := Result{Err: errCooling}

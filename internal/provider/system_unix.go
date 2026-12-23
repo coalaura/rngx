@@ -24,10 +24,11 @@ func processClock() (string, eventReader, bool) {
 
 func appendUsage(sources []Source) []Source {
 	return appendProbe(sources, &activity{
-		name:   "process-activity",
-		group:  "cpu-timing",
-		method: "getrusage, faults and context switches",
-		labels: []string{"faults", "switches", "major-faults", "involuntary"},
+		name:    "process-activity",
+		process: true,
+		group:   "cpu-timing",
+		method:  "getrusage, faults and context switches",
+		labels:  []string{"faults", "switches", "major-faults", "involuntary"},
 		read: func() (counters, error) {
 			var usage unix.Rusage
 

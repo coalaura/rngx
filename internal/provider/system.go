@@ -46,6 +46,8 @@ func appendProbe(sources []Source, probe *activity) []Source {
 
 func pageLatency(touch bool) func(context.Context, *Result) error {
 	return func(ctx context.Context, result *Result) error {
+		defer beginWorkload()()
+
 		method, read := counter()
 		result.Method = method + ", private allocation"
 

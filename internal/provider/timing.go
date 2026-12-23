@@ -99,6 +99,8 @@ func jitter(ctx context.Context, result *Result) error {
 // Insert each cache line into one irregular cycle. This scatters dependent
 // loads across pages; neither a cache miss nor DRAM access is guaranteed.
 func cycle(ctx context.Context, size, line int) ([]uint32, error) {
+	defer beginWorkload()()
+
 	links := make([]uint32, size/4)
 	stride := line / 4
 	state := uint32(1)
@@ -171,6 +173,7 @@ func memorySource(name string, size, line int) Source {
 
 		method, read := counter()
 		result.Method = fmt.Sprintf("%s, %d KiB walk", method, size>>10)
+		result.technique = method + ", pointer walk"
 
 		return measureAdaptive(ctx, result, read, memorySamples, func() {
 			for range 128 {
@@ -229,6 +232,11 @@ func measureAdaptive(ctx context.Context, result *Result, read func() uint64, co
 		repeats *= 2
 	}
 
+	if result.technique == "" {
+		result.technique = result.Method
+	}
+
+	result.multiplier = repeats
 	result.Method = result.Method + ", " + strconv.Itoa(repeats) + "x"
 
 	return measure(ctx, result, read, count, func() {

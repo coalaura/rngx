@@ -134,6 +134,8 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 			return err
 		}
 
+		result.compactChannels()
+
 		return state.checkSeries(result.Data)
 	}
 

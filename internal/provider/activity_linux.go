@@ -53,6 +53,8 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 	}
 
 	seen := make(map[string]bool, 2*maxActivityDevices)
+	stats := make(map[attributeID]bool, maxActivityDevices)
+	backing := make(map[string]*activity, maxActivityDevices)
 	limit := len(probes) + maxActivityDevices
 	initial := len(probes)
 
@@ -65,11 +67,14 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 		}
 
 		device, _ := filepath.EvalSymlinks(path + "/device")
-		if device != "" && seen[device] {
+		if network && device != "" && seen[device] {
 			continue
 		}
 
-		alias := ""
+		var (
+			alias string
+			stat  attributeID
+		)
 
 		probe := &activity{name: group + ":" + name, group: group, method: method, device: group + ":" + key}
 		probe.labels = []string{"reads", "writes", "read-ms", "write-ms"}
@@ -113,6 +118,11 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 				continue
 			}
 
+			stat = attributeIdentity(path + "/stat")
+			if stat != (attributeID{}) && stats[stat] {
+				continue
+			}
+
 			alias = attribute(path + "/wwid")
 			if alias == "" {
 				alias = attribute(path + "/device/wwid")
@@ -138,6 +148,30 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 		seen[key] = true
 		seen[alias] = true
 		seen[device] = true
+
+		if !network {
+			stats[stat] = true
+
+			// Distinct namespaces and members of a mirror can share a
+			// controller or holder without being aliases. Serialize their
+			// polls and expose the dependency, retaining each counter set.
+			keys := append(directory(path+"/holders"), device)
+
+			for _, key := range keys {
+				other := backing[key]
+				if other != nil && other.device != probe.device {
+					prior := other.device
+
+					for _, member := range probes[initial:] {
+						if member.device == prior {
+							member.device = probe.device
+						}
+					}
+				}
+
+				backing[key] = probe
+			}
+		}
 
 		probes = append(probes, probe)
 

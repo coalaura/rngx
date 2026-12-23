@@ -28,6 +28,8 @@ func appendScheduler(sources []Source) []Source {
 // Every exchange completes before checking cancellation. Only the measuring
 // goroutine decides when to stop; it always releases and joins its peer.
 func wakeup(ctx context.Context, result *Result) error {
+	defer beginWorkload()()
+
 	err := ctx.Err()
 	if err != nil {
 		return err
@@ -74,6 +76,8 @@ func wakeup(ctx context.Context, result *Result) error {
 
 func handoff(pinned bool) func(context.Context, *Result) error {
 	return func(ctx context.Context, result *Result) error {
+		defer beginWorkload()()
+
 		err := ctx.Err()
 		if err != nil {
 			return err
@@ -124,6 +128,8 @@ func handoff(pinned bool) func(context.Context, *Result) error {
 }
 
 func contention(ctx context.Context, result *Result) error {
+	defer beginWorkload()()
+
 	err := ctx.Err()
 	if err != nil {
 		return err

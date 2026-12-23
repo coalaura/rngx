@@ -81,11 +81,12 @@ func appendNative(sources []Source) []Source {
 	}
 
 	sources = appendProbe(sources, &activity{
-		name:   "process-faults",
-		group:  "cpu-timing",
-		method: "GetProcessMemoryInfo",
-		labels: []string{"page-faults"},
-		read:   processFaults,
+		name:    "process-faults",
+		process: true,
+		group:   "cpu-timing",
+		method:  "GetProcessMemoryInfo",
+		labels:  []string{"page-faults"},
+		read:    processFaults,
 	})
 
 	sources = appendProbe(sources, &activity{
@@ -165,6 +166,8 @@ func appendNative(sources []Source) []Source {
 }
 
 func cycleDeltas(ctx context.Context, result *Result) error {
+	defer beginWorkload()()
+
 	result.Method = "QueryProcessCycleTime"
 
 	return eventDeltas(ctx, result, processCycles)

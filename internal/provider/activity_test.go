@@ -2,11 +2,120 @@ package provider
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestBurstChannels(t *testing.T) {
+	probe := activity{labels: []string{"a", "b", "c"}}
+	source := probe.source()
+
+	for round := range 2 {
+		result := Result{Source: source}
+
+		var tokens [4]uint8
+
+		for i := range tokens {
+			poll := Result{Source: source, attempted: true, traceAccepted: []*uint8{&tokens[i]}}
+
+			if i == 1 {
+				poll.Err = ErrInactive
+			} else {
+				poll.sample(101, 102, 103, 0, int64(i), 7+int64(i*round), 0)
+			}
+
+			result.mergeBurst(&poll)
+		}
+
+		result.compactChannels()
+
+		var tap capture
+
+		tap.record(&result)
+
+		stride := (4 + round) * 8
+		mask := byte(2 + round*4)
+
+		if len(result.Data) != 3*stride+1 || result.Data[3*stride] != mask || binary.LittleEndian.Uint64(result.Data[stride+24:]) != 2 {
+			t.Fatal("lost varying sibling or retained constant channel", result)
+		}
+
+		if tokens[1] != 0 || tokens[0]&15 != mask || tokens[2] != tokens[0] || tokens[3] != tokens[0] {
+			t.Fatal("incorrect accepted channels", tokens)
+		}
+	}
+}
+
+func TestIdleActivityRecovery(t *testing.T) {
+	var probe activity
+
+	start := time.Unix(1, 0)
+
+	for i := range 32 {
+		err := probe.update(new(Result), counters{}, start.Add(time.Duration(i)*time.Second))
+		if !errors.Is(err, ErrInactive) {
+			t.Fatal(err)
+		}
+	}
+
+	if probe.backoff != activityCeiling || probe.backoff <= 16*time.Millisecond {
+		t.Fatal(probe.backoff)
+	}
+
+	for i := range 16 {
+		err := probe.update(new(Result), counters{uint64(i + 1)}, start.Add(time.Duration(i+32)*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if probe.backoff != activityFloor {
+		t.Fatal(probe.backoff)
+	}
+}
+
+func TestProcessWorkloadBoundary(t *testing.T) {
+	var faults uint64
+
+	probe := activity{process: true}
+
+	probe.read = func() (counters, error) {
+		faults++
+
+		return counters{faults}, nil
+	}
+
+	poll := func(want error) {
+		t.Helper()
+		probe.backoff = 0
+
+		var result Result
+
+		err := probe.observe(t.Context(), &result)
+		if !errors.Is(err, want) || want != nil && result.Data != nil {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+	}
+
+	poll(errBaseline)
+	beginWorkload()()
+	poll(errBaseline)
+
+	overlap := func() {
+		defer beginWorkload()()
+		beginWorkload()()
+
+		poll(errBaseline)
+		poll(errBaseline)
+	}
+
+	overlap()
+	poll(errBaseline)
+	poll(nil)
+}
 
 func TestBurstDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

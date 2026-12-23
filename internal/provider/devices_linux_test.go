@@ -103,7 +103,7 @@ func TestSensorUpdates(t *testing.T) {
 	}
 
 	err = probe.read(&result)
-	if !errors.Is(err, ErrInactive) {
+	if !errors.Is(err, ErrInactive) || probe.interval != 2*time.Second {
 		t.Fatal("unchanged reading accepted")
 	}
 
@@ -117,7 +117,7 @@ func TestSensorUpdates(t *testing.T) {
 	probe.last = probe.last.Add(-probe.interval)
 
 	err = probe.observe(t.Context(), &result)
-	if err != nil || result.Samples != 1 || binary.LittleEndian.Uint64(result.Data[8:]) != 1020 {
+	if err != nil || result.Samples != 1 || binary.LittleEndian.Uint64(result.Data[8:]) != 1020 || probe.interval != time.Second {
 		t.Fatal("missing update")
 	}
 

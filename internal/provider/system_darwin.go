@@ -44,10 +44,11 @@ func appendNative(sources []Source) []Source {
 	sources = appendUsage(sources)
 
 	sources = appendProbe(sources, &activity{
-		name:   "process-performance",
-		group:  "cpu-timing",
-		method: "proc_pid_rusage v4",
-		labels: []string{"cycles", "instructions", "runnable"},
+		name:    "process-performance",
+		process: true,
+		group:   "cpu-timing",
+		method:  "proc_pid_rusage v4",
+		labels:  []string{"cycles", "instructions", "runnable"},
 		read: func() (counters, error) {
 			usage, err := processUsage()
 
@@ -56,10 +57,11 @@ func appendNative(sources []Source) []Source {
 	})
 
 	return appendProbe(sources, &activity{
-		name:   "process-power",
-		group:  "cpu-timing",
-		method: "proc_pid_rusage v4, energy accounting and wakeups",
-		labels: []string{"interrupt-wakeups", "idle-wakeups", "billed-energy", "serviced-energy"},
+		name:    "process-power",
+		process: true,
+		group:   "cpu-timing",
+		method:  "proc_pid_rusage v4, energy accounting and wakeups",
+		labels:  []string{"interrupt-wakeups", "idle-wakeups", "billed-energy", "serviced-energy"},
 		read: func() (counters, error) {
 			usage, err := processUsage()
 

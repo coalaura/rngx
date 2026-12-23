@@ -47,6 +47,7 @@ type rawSeries struct {
 	Candidate  bool
 	Exclusion  string
 	Method     string
+	Parameters parameters
 	Schedule   string
 	Failure    string
 	Planned    int // Zero means no predetermined fixed size.
@@ -66,15 +67,26 @@ type rawSeries struct {
 	Times      []time.Duration
 	Values     []int64
 	Intervals  []time.Duration // Acquisition intervals for cumulative activity deltas only.
+	Accepted   []bool          // Aligned with Values, after acquisition and series checks.
+}
+
+type parameters struct {
+	MinMultiplier int           `json:"min_work_multiplier,omitempty"`
+	MaxMultiplier int           `json:"max_work_multiplier,omitempty"`
+	MinInterval   time.Duration `json:"min_interval_ns,omitempty"`
+	MaxInterval   time.Duration `json:"max_interval_ns,omitempty"`
 }
 
 type reading struct {
+	accepted *uint8
 	elapsed  time.Duration
 	value    int64
 	interval time.Duration
 }
 
 type capture struct {
+	parameters parameters
+	hardware   []bool
 	planned    int
 	method     string
 	attempts   int
@@ -107,10 +119,48 @@ func (tap *capture) record(result *Result) {
 	if result.attempted {
 		tap.attempts++
 
-		if result.Method != "" {
+		if result.Err == nil {
+			for _, accepted := range result.traceAccepted {
+				*accepted = ^result.omitted
+			}
+
+			// Only the final fresh window is returned, even after finishing
+			// a partial window left by an interrupted hardware acquisition.
+			end := len(tap.stream)
+			if end >= WindowBytes && len(tap.hardware) >= end && !tap.truncated.Load() {
+				for index := end - WindowBytes; index < end; index++ {
+					tap.hardware[index] = true
+				}
+			}
+		}
+
+		params := &tap.parameters
+
+		if result.multiplier > 0 {
+			if params.MinMultiplier == 0 || result.multiplier < params.MinMultiplier {
+				params.MinMultiplier = result.multiplier
+			}
+
+			params.MaxMultiplier = max(params.MaxMultiplier, result.multiplier)
+		}
+
+		if result.pollInterval > 0 {
+			if params.MinInterval == 0 || result.pollInterval < params.MinInterval {
+				params.MinInterval = result.pollInterval
+			}
+
+			params.MaxInterval = max(params.MaxInterval, result.pollInterval, result.maxPollInterval)
+		}
+
+		method := result.technique
+		if method == "" {
+			method = result.Method
+		}
+
+		if method != "" {
 			if tap.method == "" {
-				tap.method = result.Method
-			} else if tap.method != result.Method {
+				tap.method = method
+			} else if tap.method != method {
 				tap.method = "mixed"
 			}
 		}
@@ -458,6 +508,7 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 		// Adaptive observation buffers are limits, never sampling plans.
 		if source.Kind != Observation && source.Read != nil && source.nextPoll == nil && source.burst == nil {
 			tap.planned = hardwareRounds * WindowBytes
+			tap.hardware = make([]bool, limit)
 		}
 
 		if len(source.lanes) > 0 {
@@ -476,6 +527,15 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 			var previous time.Time
 
 			sources[index].observe = func(ctx context.Context, result *Result) error {
+				// Only the receiver can commit this token. Late workers,
+				// idle polls and rejected series leave readings unmarked.
+				accepted := new(uint8)
+				result.traceAccepted = []*uint8{accepted}
+
+				offer := func(lane *capture, elapsed time.Duration, value int64, interval time.Duration) {
+					lane.push(reading{accepted: accepted, elapsed: elapsed, value: value, interval: interval})
+				}
+
 				// Check the first poll of a new window under registry ownership too.
 				if source.burst == nil && source.nextPoll != nil && time.Now().Before(source.nextPoll()) {
 					return errBackoff
@@ -493,10 +553,10 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 						if !start.IsZero() {
 							interval = end.Sub(start)
-							tap.lanes[0].offer(elapsed, int64(interval))
+							offer(&tap.lanes[0], elapsed, int64(interval), 0)
 						}
 
-						tap.lanes[1].offer(elapsed, int64(latency))
+						offer(&tap.lanes[1], elapsed, int64(latency), 0)
 
 						// The probe persists across windows. Only a pair of completed
 						// polls in this window can supply a delta and its denominator.
@@ -509,7 +569,7 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 						}
 
 						for lane := range source.burst.labels {
-							tap.lanes[lane+2].push(reading{elapsed: elapsed, value: int64(values[lane]), interval: interval})
+							offer(&tap.lanes[lane+2], elapsed, int64(values[lane]), interval)
 						}
 					}
 
@@ -535,16 +595,16 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 					}
 
 					if len(tap.lanes) > 0 {
-						tap.lanes[0].offer(elapsed, first)
+						offer(&tap.lanes[0], elapsed, first, 0)
 
 						for lane := range tap.lanes[1:] {
-							tap.lanes[lane+1].offer(elapsed, int64(binary.LittleEndian.Uint64(rest[lane*8:])))
+							offer(&tap.lanes[lane+1], elapsed, int64(binary.LittleEndian.Uint64(rest[lane*8:])), 0)
 						}
 
 						return
 					}
 
-					tap.offer(elapsed, first)
+					offer(tap, elapsed, first, 0)
 				}
 
 				return source.observe(ctx, result)
@@ -657,7 +717,16 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 		}
 
 		for lane, label := range result.Source.lanes {
-			trial := tap.lanes[lane].series(name+"/"+label, result)
+			bit := lane
+
+			if result.Source.burst != nil {
+				bit = lane - 2
+				if bit < 0 {
+					bit = 7 // Timing metadata is independent of the four counter bits.
+				}
+			}
+
+			trial := tap.lanes[lane].laneSeries(name+"/"+label, result, bit)
 			trial.Method = tap.method
 			trial.Role = label
 
@@ -921,6 +990,14 @@ func TestCrossFamilyAssessment(t *testing.T) {
 		}
 
 		fixed := describe(&series[2], nil)
+		accepted := fast.acceptedOnly()
+		timer := series[3].acceptedOnly()
+		row.Accepted.compare(&accepted, &timer, timer.Alias)
+
+		if len(accepted.Values) != 0 || len(timer.Values) != timingRounds || len(series[2].acceptedOnly().Values) != fixed.Samples || row.Accepted.Strongest != nil {
+			t.Fatal("incorrect accepted acquisition attribution", len(accepted.Values), len(timer.Values), row.Accepted)
+		}
+
 		if fixed.IID == nil || fixed.Samples != hardwareRounds*WindowBytes || series[2].Attempts != hardwareRounds {
 			t.Fatal(fixed)
 		}
@@ -993,6 +1070,7 @@ func TestSensorAssessment(t *testing.T) {
 }
 
 func (tap *capture) statistics(trial *rawSeries) {
+	trial.Parameters = tap.parameters
 	trial.Attempts = tap.attempts
 	trial.Deferred = tap.deferred
 	trial.Rejected = tap.rejected
@@ -1008,6 +1086,10 @@ func (tap *capture) statistics(trial *rawSeries) {
 }
 
 func (tap *capture) series(name string, result *Result) rawSeries {
+	return tap.laneSeries(name, result, 0)
+}
+
+func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 	trial := rawSeries{Name: name, Method: tap.method, Planned: tap.planned, Truncated: tap.truncated.Load()}
 
 	tap.statistics(&trial)
@@ -1055,10 +1137,16 @@ func (tap *capture) series(name string, result *Result) rawSeries {
 	}
 
 	trial.Values = make([]int64, len(tap.stream))
+	trial.Accepted = make([]bool, len(trial.Values))
 	trial.Times = make([]time.Duration, len(trial.Values))
 
 	for position := range trial.Values {
 		item := <-tap.stream
+		if item.accepted != nil {
+			trial.Accepted[position] = *item.accepted&(1<<bit) != 0
+		} else if position < len(tap.hardware) {
+			trial.Accepted[position] = tap.hardware[position]
+		}
 
 		trial.Times[position] = item.elapsed
 		trial.Values[position] = item.value
@@ -1129,6 +1217,10 @@ func (series *rawSeries) activityCounter() bool {
 	return series.Schedule == "activity" && series.Role == "counter delta"
 }
 
+func (series *rawSeries) validDelta(index int) bool {
+	return index < len(series.Intervals) && index < len(series.Times) && series.Values[index] >= 0 && series.Intervals[index] > 0 && series.Intervals[index] <= series.Times[index]
+}
+
 func binMean(series *rawSeries, start int, width time.Duration) (float64, int) {
 	bin := series.Times[start] / width
 	end := start
@@ -1141,16 +1233,11 @@ func binMean(series *rawSeries, start int, width time.Duration) (float64, int) {
 
 	for ; end < len(series.Times) && series.Times[end]/width == bin; end++ {
 		if counter {
-			if end >= len(series.Intervals) || series.Values[end] < 0 {
+			if !series.validDelta(end) {
 				continue
 			}
 
-			interval := series.Intervals[end]
-			if interval <= 0 || interval > series.Times[end] {
-				continue
-			}
-
-			duration += interval
+			duration += series.Intervals[end]
 		}
 
 		total += float64(series.Values[end])

@@ -5,12 +5,13 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	activityFloor   = 500 * time.Microsecond
-	activityCeiling = 16 * time.Millisecond
+	activityCeiling = 256 * time.Millisecond
 )
 
 type counters [4]uint64
@@ -23,6 +24,8 @@ type activity struct {
 	method   string
 	labels   []string
 	gauge    bool // non-cumulative readings, e.g. frequency
+	process  bool // cumulative accounting for rngx itself
+	epoch    uint64
 	minimum  time.Duration
 	read     func() (counters, error)
 	prior    counters
@@ -32,6 +35,19 @@ type activity struct {
 	changed  time.Time
 	interval time.Duration
 	backoff  time.Duration
+}
+
+// Across registries, including workers that outlive cancellation. The low
+// word counts active workloads; the high word detects a whole workload
+// between polls. Never subtract an estimated number of events.
+var workloadEpoch atomic.Uint64
+
+func beginWorkload() func() {
+	workloadEpoch.Add(1<<32 + 1)
+
+	return func() {
+		workloadEpoch.Add(^uint64(0))
+	}
 }
 
 func (probe *activity) source() Source {
@@ -59,6 +75,7 @@ func (probe *activity) observe(ctx context.Context, result *Result) error {
 	defer probe.mu.Unlock()
 
 	result.Method = probe.method
+	result.pollInterval = max(probe.minimum, probe.backoff)
 
 	err := ctx.Err()
 	if err != nil {
@@ -77,6 +94,7 @@ func (probe *activity) observe(ctx context.Context, result *Result) error {
 		started = measurementNow()
 	}
 
+	before := workloadEpoch.Load()
 	current, err := probe.read()
 
 	result.traceAt = measurementNow()
@@ -97,6 +115,15 @@ func (probe *activity) observe(ctx context.Context, result *Result) error {
 	err = ctx.Err()
 	if err != nil {
 		return err
+	}
+
+	if probe.process {
+		// A read straddling a workload cannot anchor the next delta either.
+		if uint32(before) != 0 || before != probe.epoch || before != workloadEpoch.Load() {
+			probe.last = time.Time{}
+		}
+
+		probe.epoch = before
 	}
 
 	return probe.update(result, current, time.Now())
