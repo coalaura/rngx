@@ -12,29 +12,42 @@ import (
 const (
 	activityFloor   = 500 * time.Microsecond
 	activityCeiling = 256 * time.Millisecond
+	sensorCeiling   = 4 * time.Second
 )
 
 type counters [4]uint64
 
+type storageInfo struct {
+	Aliases    int  `json:"aliases_removed,omitempty"`
+	Controller bool `json:"shared_controller,omitempty"`
+	Partition  bool `json:"stack_component_has_partition,omitempty"`
+	Stack      bool `json:"stack_member,omitempty"`
+	Mirror     bool `json:"stack_component_has_mirror,omitempty"`
+	Incomplete bool `json:"scan_limited,omitempty"`
+}
+
 type activity struct {
-	mu       sync.Mutex
-	name     string
-	group    string
-	device   string
-	method   string
-	labels   []string
-	gauge    bool // non-cumulative readings, e.g. frequency
-	process  bool // cumulative accounting for rngx itself
-	epoch    uint64
-	minimum  time.Duration
-	read     func() (counters, error)
-	prior    counters
-	last     time.Time
-	measured time.Time
-	retry    time.Time
-	changed  time.Time
-	interval time.Duration
-	backoff  time.Duration
+	mu        sync.Mutex
+	name      string
+	group     string
+	device    string
+	storage   *storageInfo
+	backing   string
+	method    string
+	labels    []string
+	gauge     bool // non-cumulative readings, e.g. frequency
+	process   bool // cumulative accounting for rngx itself
+	epoch     uint64
+	minimum   time.Duration
+	telemetry bool
+	read      func() (counters, error)
+	prior     counters
+	last      time.Time
+	measured  time.Time
+	retry     time.Time
+	changed   time.Time
+	interval  time.Duration
+	backoff   time.Duration
 }
 
 // Across registries, including workers that outlive cancellation. The low
@@ -117,16 +130,24 @@ func (probe *activity) observe(ctx context.Context, result *Result) error {
 		return err
 	}
 
+	workloadReset := false
+
 	if probe.process {
 		// A read straddling a workload cannot anchor the next delta either.
-		if uint32(before) != 0 || before != probe.epoch || before != workloadEpoch.Load() {
+		workloadReset = uint32(before) != 0 || before != workloadEpoch.Load() || !probe.last.IsZero() && before != probe.epoch
+		if workloadReset {
 			probe.last = time.Time{}
 		}
 
 		probe.epoch = before
 	}
 
-	return probe.update(result, current, time.Now())
+	err = probe.update(result, current, time.Now())
+	if workloadReset && errors.Is(err, errBaseline) {
+		return errWorkloadBaseline
+	}
+
+	return err
 }
 
 func (probe *activity) update(result *Result, current counters, now time.Time) error {
@@ -179,6 +200,12 @@ func (probe *activity) update(result *Result, current counters, now time.Time) e
 	}
 
 	if !changed {
+		if probe.telemetry {
+			probe.backoff = sensorBackoff(probe.backoff, probe.minimum)
+
+			return errUnchanged
+		}
+
 		probe.backoff = min(probe.backoff*2, activityCeiling)
 
 		return ErrInactive
@@ -208,4 +235,8 @@ func (probe *activity) update(result *Result, current counters, now time.Time) e
 	probe.backoff = max(activityFloor, probe.backoff/2)
 
 	return nil
+}
+
+func sensorBackoff(interval, minimum time.Duration) time.Duration {
+	return min(2*max(interval, minimum), max(minimum, sensorCeiling))
 }

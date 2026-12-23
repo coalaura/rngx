@@ -117,6 +117,34 @@ func TestProcessWorkloadBoundary(t *testing.T) {
 	poll(nil)
 }
 
+func TestWorkloadBaselineAccounting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var count uint64
+
+		probe := &activity{name: "process-activity", process: true, labels: []string{"faults"}}
+
+		probe.read = func() (counters, error) {
+			count++
+
+			if count == 2 {
+				beginWorkload()()
+			}
+
+			return counters{count * count}, nil
+		}
+
+		sources := []Source{probe.source()}
+
+		series := captureWindow(t.Context(), assessmentRegistry(sources), sources, collectionTimeout, 0, measurementNow)
+		row := acquisitionOf(&series[0], 1, 1)
+
+		// First poll, straddling read, then the first clean anchor.
+		if row.Baselines != 3 || row.WorkloadBaselines != 2 || row.Attempts != assessmentRounds || len(series[2].Values) != maxPolls*assessmentRounds-3 {
+			t.Fatal(row, len(series[2].Values))
+		}
+	})
+}
+
 func TestBurstDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var registry Registry
@@ -304,6 +332,39 @@ func TestAssessmentCounterWindows(t *testing.T) {
 			}
 
 			time.Sleep(24 * time.Hour)
+		}
+	})
+}
+
+func TestAssessmentGaugeWindows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			registry Registry
+			count    uint64
+		)
+
+		probe := activity{name: "gauge", labels: []string{"power"}, gauge: true}
+		source := probe.source()
+
+		source.observe = func(_ context.Context, result *Result) error {
+			count++
+			result.traceAt = time.Now()
+
+			return probe.update(result, counters{count * count}, result.traceAt)
+		}
+
+		sources := []Source{source}
+
+		for range 2 {
+			start := count
+			series := assessWindow(t.Context(), &registry, sources)
+
+			gauge := &series[2]
+			filtered := gauge.acceptedOnly()
+
+			if gauge.Values[0] != int64((start+1)*(start+1)) || gauge.Accepted[0] || filtered.Values[0] != int64(2*start+3) || filtered.Times[0] != gauge.Times[1] {
+				t.Fatal("gauge crossed window or lost first raw value")
+			}
 		}
 	})
 }

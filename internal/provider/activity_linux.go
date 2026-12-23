@@ -53,8 +53,9 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 	}
 
 	seen := make(map[string]bool, 2*maxActivityDevices)
-	stats := make(map[attributeID]bool, maxActivityDevices)
-	backing := make(map[string]*activity, maxActivityDevices)
+
+	var disks blockTopology
+
 	limit := len(probes) + maxActivityDevices
 	initial := len(probes)
 
@@ -62,7 +63,7 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 		path := root + "/" + name
 
 		key := attribute(path + identity)
-		if key == "" || seen[key] {
+		if key == "" || network && seen[key] {
 			continue
 		}
 
@@ -71,10 +72,7 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 			continue
 		}
 
-		var (
-			alias string
-			stat  attributeID
-		)
+		var alias string
 
 		probe := &activity{name: group + ":" + name, group: group, method: method, device: group + ":" + key}
 		probe.labels = []string{"reads", "writes", "read-ms", "write-ms"}
@@ -118,21 +116,6 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 				continue
 			}
 
-			stat = attributeIdentity(path + "/stat")
-			if stat != (attributeID{}) && stats[stat] {
-				continue
-			}
-
-			alias = attribute(path + "/wwid")
-			if alias == "" {
-				alias = attribute(path + "/device/wwid")
-			}
-
-			if alias != "" {
-				alias = "wwid:" + alias
-				probe.device = group + ":" + alias
-			}
-
 			probe.read = blockReader(path, key)
 		}
 
@@ -145,32 +128,12 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 			continue
 		}
 
-		seen[key] = true
-		seen[alias] = true
-		seen[device] = true
-
-		if !network {
-			stats[stat] = true
-
-			// Distinct namespaces and members of a mirror can share a
-			// controller or holder without being aliases. Serialize their
-			// polls and expose the dependency, retaining each counter set.
-			keys := append(directory(path+"/holders"), device)
-
-			for _, key := range keys {
-				other := backing[key]
-				if other != nil && other.device != probe.device {
-					prior := other.device
-
-					for _, member := range probes[initial:] {
-						if member.device == prior {
-							member.device = probe.device
-						}
-					}
-				}
-
-				backing[key] = probe
-			}
+		if network {
+			seen[key] = true
+			seen[alias] = true
+			seen[device] = true
+		} else if !disks.add(probe, path, name, device) {
+			continue
 		}
 
 		probes = append(probes, probe)
@@ -178,6 +141,10 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 		if len(probes) == limit {
 			break
 		}
+	}
+
+	if !network {
+		disks.resolve(root, names)
 	}
 
 	return probes

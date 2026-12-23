@@ -80,6 +80,39 @@ func TestClockDomains(t *testing.T) {
 	}
 }
 
+func TestClockBracketAttribution(t *testing.T) {
+	var points [threadSamples + 2]clockPoint
+
+	for index := range points {
+		stamp := int64(index * 10000)
+		points[index] = clockPoint{midpoint: stamp, stamp: stamp, width: 100}
+	}
+
+	var tap capture
+
+	for range 2 {
+		result := Result{attempted: true, Method: "PTP extended"}
+		result.Err = compareDomains(&result, points[:], false, time.Time{})
+
+		tap.record(&result)
+
+		if !errors.Is(result.Err, errSharedClock) || result.Samples != threadSamples || result.clockDistinct != 0 {
+			t.Fatal("accepted unresolved rate", result.Err)
+		}
+
+		for index := range points {
+			points[index].stamp += int64(index%3) * 10
+		}
+	}
+
+	trial := tap.series("clock", new(Result))
+	row := acquisitionOf(&trial, 1, 1)
+
+	if row.Reasons["insufficient rate residuals"] != 1 || row.Reasons["residuals within bracket uncertainty"] != 1 || row.ClockMasked != threadSamples+1 || row.ClockResolved != 2*(threadSamples+1) || row.Accepted != 0 {
+		t.Fatal(row)
+	}
+}
+
 func TestPerformanceDeltas(t *testing.T) {
 	var (
 		result Result

@@ -428,6 +428,11 @@ func TestUnavailableRecovers(t *testing.T) {
 }
 
 func TestStalledRead(t *testing.T) {
+	// Join the cancelled worker before the next test measures shared capacity.
+	synctest.Test(t, stalledRead)
+}
+
+func stalledRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -717,6 +722,63 @@ func TestClockRejections(t *testing.T) {
 			t.Errorf("%v: got %q, want inactive with reason %q", cause, got, want)
 		}
 	}
+}
+
+func TestClockRetryRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			registry Registry
+			calls    int
+			tap      capture
+		)
+
+		source := Source{Name: "clock", Group: "clock", Kind: Observation}
+
+		source.observe = func(_ context.Context, result *Result) error {
+			calls++
+			result.Method = "PTP extended"
+			result.sample(int64(calls))
+
+			if calls <= 9 || calls == 11 {
+				return errClockBracket
+			}
+
+			return nil
+		}
+
+		sources := []Source{source}
+
+		for attempt := range 12 {
+			results := registry.Collect(t.Context(), sources)
+
+			tap.record(&results[0])
+
+			if attempt < 9 && (results[0].Data != nil || !errors.Is(results[0].Err, errClockBracket)) {
+				t.Fatal("invalid rejected clock acquisition")
+			}
+
+			Clear(results)
+
+			delay := results[0].retryDelay
+			if delay > 0 {
+				deferred := registry.Collect(t.Context(), sources)
+				tap.record(&deferred[0])
+
+				if delay > 4*time.Second || deferred[0].attempted || !errors.Is(deferred[0].Err, errCooling) {
+					t.Fatal("unbounded or bypassed cooldown")
+				}
+
+				time.Sleep(delay)
+			}
+		}
+
+		trial := tap.series("clock", new(Result))
+		row := acquisitionOf(&trial, 1, 1)
+
+		if calls != 12 || row.Attempts != 12 || row.Accepted != 2 || row.Deferred != 7 || row.RetryDelay != 4*time.Second || row.Scheduled != 19 || row.Reasons["deferred"] != 7 {
+			t.Fatal(row)
+		}
+	})
 }
 
 func TestCounterResolution(t *testing.T) {

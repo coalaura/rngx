@@ -90,6 +90,7 @@ func compareClocks(result *Result, points []clockPoint, cycles bool, origin time
 		prior    int64
 		drift    int64
 		resolved int
+		masked   int
 		distinct int
 	)
 
@@ -111,6 +112,8 @@ func compareClocks(result *Result, points []clockPoint, cycles bool, origin time
 
 			if residual > uncertainty || residual < -uncertainty {
 				distinct++
+			} else if residual > 1 || residual < -1 {
+				masked++
 			}
 		}
 
@@ -132,12 +135,22 @@ func compareClocks(result *Result, points []clockPoint, cycles bool, origin time
 
 	_, cutoff := timingLimits(result.Samples)
 
+	result.clockResolved = resolved
+	result.clockDistinct = distinct
+	result.clockMasked = masked
+
 	if resolved < result.Samples*3/4 {
 		return errUnresolved
 	}
 
 	if distinct < result.Samples/8 {
-		return errSharedClock
+		// Attribute to the bracket only if it accounts for the shortfall.
+		// Even a zero-width bracket retains the one-nanosecond floor.
+		if distinct+masked >= result.Samples/8 {
+			return errClockBracket
+		}
+
+		return errClockRate
 	}
 
 	if dominantDuration(result.Data[16:], 32, cutoff) {

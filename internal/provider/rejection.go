@@ -25,16 +25,24 @@ func Rejection(err error) string {
 		return "permission denied"
 	case unsupported(err):
 		return "unsupported"
+	case errors.Is(err, errWorkloadBaseline):
+		return "workload baseline"
 	case errors.Is(err, errBaseline):
 		return "baseline"
 	case errors.Is(err, errUnscheduled):
 		return "counter stopped or multiplexed"
 	case errors.Is(err, errVariation):
 		return "insufficient variation"
+	case errors.Is(err, errClockRate):
+		return "insufficient rate residuals"
+	case errors.Is(err, errClockBracket):
+		return "residuals within bracket uncertainty"
 	case errors.Is(err, errSharedClock):
 		return "shared rate or within bracket uncertainty"
 	case errors.Is(err, errUnresolved):
 		return "insufficient clock resolution"
+	case errors.Is(err, errUnchanged):
+		return "unchanged sensor"
 	case errors.Is(err, ErrInactive):
 		return "inactive"
 	case errors.Is(err, strconv.ErrRange), errors.Is(err, strconv.ErrSyntax):

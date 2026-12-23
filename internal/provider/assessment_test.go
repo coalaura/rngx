@@ -5,6 +5,7 @@ import (
 	"crypto/sha512"
 	"encoding/binary"
 	"errors"
+	"hash/maphash"
 	"math"
 	"strings"
 	"sync"
@@ -33,42 +34,45 @@ const (
 )
 
 type rawSeries struct {
-	Name       string
-	Alias      string
-	Collector  string
-	Role       string
-	Baselines  int
-	Idle       int
-	Details    map[string]int
-	Unresolved bool
-	Base       string
-	Kind       Kind
-	Assurance  Assurance
-	Candidate  bool
-	Exclusion  string
-	Method     string
-	Parameters parameters
-	Schedule   string
-	Failure    string
-	Planned    int // Zero means no predetermined fixed size.
-	Truncated  bool
-	Attempts   int
-	Deferred   int
-	Rejected   int
-	Reasons    map[string]int
-	Latency    time.Duration
-	Setup      time.Duration
-	SetupErr   string
-	ReadTime   time.Duration
-	Expected   int
-	Group      string
-	Device     string
-	Evidence   string
-	Times      []time.Duration
-	Values     []int64
-	Deltas     []int64         // Signed activity gauge inputs at accepted positions in Values.
-	Intervals  []time.Duration // Acquisition intervals for cumulative activity deltas only.
-	Accepted   []bool          // Aligned with Values, after acquisition and series checks.
+	Name              string
+	Alias             string
+	Collector         string
+	Role              string
+	Baselines         int
+	WorkloadBaselines int
+	Idle              int
+	Details           map[string]int
+	Unresolved        bool
+	Base              string
+	Kind              Kind
+	Assurance         Assurance
+	Candidate         bool
+	Exclusion         string
+	Method            string
+	Parameters        parameters
+	Schedule          string
+	Failure           string
+	Planned           int // Zero means no predetermined fixed size.
+	Truncated         bool
+	Attempts          int
+	Deferred          int
+	Rejected          int
+	Reasons           map[string]int
+	Latency           time.Duration
+	Setup             time.Duration
+	SetupErr          string
+	ReadTime          time.Duration
+	Expected          int
+	Group             string
+	Device            string
+	Storage           *storageInfo
+	Backing           string
+	Evidence          string
+	Times             []time.Duration
+	Values            []int64
+	Deltas            []int64         // Signed activity gauge inputs at accepted positions in Values.
+	Intervals         []time.Duration // Acquisition intervals for cumulative activity deltas only.
+	Accepted          []bool          // Aligned with Values, after acquisition and series checks.
 }
 
 type parameters struct {
@@ -76,6 +80,10 @@ type parameters struct {
 	MaxMultiplier int           `json:"max_work_multiplier,omitempty"`
 	MinInterval   time.Duration `json:"min_interval_ns,omitempty"`
 	MaxInterval   time.Duration `json:"max_interval_ns,omitempty"`
+	RetryDelay    time.Duration `json:"max_retry_delay_ns,omitempty"`
+	ClockResolved int           `json:"resolved_clock_intervals,omitempty"`
+	ClockMasked   int           `json:"residuals_masked_by_bracket,omitempty"`
+	ClockDistinct int           `json:"residuals_above_uncertainty,omitempty"`
 }
 
 type reading struct {
@@ -87,29 +95,32 @@ type reading struct {
 }
 
 type capture struct {
-	parameters parameters
-	hardware   []bool
-	planned    int
-	method     string
-	attempts   int
-	deferred   int
-	rejected   int
-	reasons    map[string]int
-	latency    time.Duration
-	setup      time.Duration
-	setupErr   string
-	readTime   atomic.Int64
-	unresolved atomic.Bool
-	baselines  atomic.Int32
-	idle       atomic.Int32
-	details    map[string]int
-	stream     chan reading
-	lanes      []capture
-	truncated  atomic.Bool
+	parameters        parameters
+	hardware          []bool
+	planned           int
+	method            string
+	attempts          int
+	deferred          int
+	rejected          int
+	reasons           map[string]int
+	latency           time.Duration
+	setup             time.Duration
+	setupErr          string
+	readTime          atomic.Int64
+	unresolved        atomic.Bool
+	baselines         atomic.Int32
+	workloadBaselines atomic.Int32
+	idle              atomic.Int32
+	details           map[string]int
+	stream            []reading
+	written           atomic.Int32
+	lanes             []capture
+	truncated         atomic.Bool
 }
 
 type pairedStats struct {
 	count         int
+	matches       int
 	meanLeft      float64
 	meanRight     float64
 	varianceLeft  float64
@@ -128,7 +139,7 @@ func (tap *capture) record(result *Result) {
 
 			// Only the final fresh window is returned, even after finishing
 			// a partial window left by an interrupted hardware acquisition.
-			end := len(tap.stream)
+			end := int(tap.written.Load())
 			if end >= WindowBytes && len(tap.hardware) >= end && !tap.truncated.Load() {
 				for index := end - WindowBytes; index < end; index++ {
 					tap.hardware[index] = true
@@ -137,6 +148,10 @@ func (tap *capture) record(result *Result) {
 		}
 
 		params := &tap.parameters
+		params.ClockResolved += result.clockResolved
+		params.ClockMasked += result.clockMasked
+		params.ClockDistinct += result.clockDistinct
+		params.RetryDelay = max(params.RetryDelay, result.retryDelay)
 
 		if result.multiplier > 0 {
 			if params.MinMultiplier == 0 || result.multiplier < params.MinMultiplier {
@@ -231,11 +246,17 @@ func (tap *capture) offer(elapsed time.Duration, value int64) {
 }
 
 func (tap *capture) push(item reading) {
-	select {
-	case tap.stream <- item:
-	default:
+	// Registry ownership serializes writers. Publish only completed slots:
+	// a timed-out worker may still be writing beyond the reader's snapshot.
+	index := int(tap.written.Load())
+	if index == len(tap.stream) {
 		tap.truncated.Store(true)
+
+		return
 	}
+
+	tap.stream[index] = item
+	tap.written.Store(int32(index + 1))
 }
 
 func (stats *pairedStats) add(first, second float64) {
@@ -422,8 +443,7 @@ func TestIIDEligibility(t *testing.T) {
 }
 
 // Retain partial trials, including unchanged telemetry and rejected data.
-// A timed-out worker may outlive Collect: use bounded, private channels
-// and only consume the completed prefix, without waiting for a close.
+// A timed-out worker may outlive Collect. Only consume its published prefix.
 func assess(ctx context.Context, sources []Source) []rawSeries {
 	var registry Registry
 
@@ -433,6 +453,75 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 func assessWindow(ctx context.Context, registry *Registry, original []Source) []rawSeries {
 	// Simulated windows must follow synctest's clock, including on Windows.
 	return captureWindow(ctx, registry, original, collectionTimeout, 0, time.Now)
+}
+
+// Reserve empty histories only. No acquisition or health state is simulated.
+func assessmentRegistry(sources []Source) *Registry {
+	registry := &Registry{
+		states:  make(map[string]*history, len(sources)),
+		reading: make(map[string]bool, sensorWorkers),
+	}
+
+	for index := range sources {
+		source := &sources[index]
+		if len(registry.states) >= maxHistories || source.disabled != nil {
+			continue
+		}
+
+		state := new(history)
+		registry.states[source.Name] = state
+
+		if source.Kind == Observation {
+			state.observations.reserve(replayObservations)
+		} else {
+			state.recent.reserve(replayBlocks)
+			state.recent.filter = &replayFilter{seed: maphash.MakeSeed()}
+			state.landmarks.reserve(replayBlocks)
+		}
+	}
+
+	return registry
+}
+
+func timingCapacity(source *Source) int {
+	if source.disabled != nil {
+		return 0
+	}
+
+	switch source.Name {
+	case "execution-jitter":
+		return jitterSamples * timingRounds
+	case "l1-target", "l2-target", "llc-target", "large-working-set", "page-traversal":
+		return memorySamples * timingRounds
+	case "goroutine-wakeup", "channel-handoff", "mutex-contention":
+		return schedulerSamples * timingRounds
+	case "thread-roundtrip", "page-allocation", "page-first-touch":
+		return threadSamples * timingRounds
+	case "clock-comparison", "storage:cached-read", "process-cycles":
+		return cachedSamples * timingRounds
+	}
+
+	if strings.HasPrefix(source.Name, "perf:") {
+		return cachedSamples * timingRounds
+	}
+
+	if source.Group == "clock" && len(source.lanes) > 0 {
+		return threadSamples * timingRounds
+	}
+
+	return jitterSamples * timingRounds
+}
+
+func captureBuffer(limit int) []reading {
+	buffer := make([]reading, limit)
+
+	// Touch less than a page apart before starting the process fault probe.
+	// Every published slot is overwritten in full by push.
+	for index := 0; index < limit; index += 64 {
+		buffer[index].elapsed = -1
+	}
+
+	return buffer
 }
 
 func captureWindow(ctx context.Context, registry *Registry, original []Source, setupBudget, extension time.Duration, now func() time.Time) []rawSeries {
@@ -451,8 +540,8 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 	results := make([]Result, len(sources))
 
-	// Keep cold starts outside all measured schedules. A failed set stays
-	// out of the registry until the next window can retry preparation.
+	// Keep working-set setup outside the measured schedules. A failed set
+	// stays out of collection until the next window can retry preparation.
 	setup, stopSetup := context.WithTimeout(ctx, setupBudget)
 
 	for index := range sources {
@@ -479,12 +568,14 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 		}
 
 		results[index].Err = ErrUnavailable
-		limit := jitterSamples * timingRounds
+		limit := timingCapacity(&source)
+		attempts := timingRounds
 
 		switch {
 		case source.burst != nil:
 			bursts = append(bursts, index)
-			limit = maxPolls * assessmentRounds
+			attempts = maxPolls * assessmentRounds
+			limit = attempts
 
 			sources[index].nextPoll = func() time.Time {
 				next := source.nextPoll()
@@ -496,6 +587,7 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 			}
 		case source.nextPoll != nil:
 			sensors = append(sensors, index)
+			attempts = sensorLimit
 			limit = sensorLimit
 		case source.Kind != Observation:
 			hardware = append(hardware, index)
@@ -505,7 +597,6 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 		}
 
 		tap := &captures[index]
-		tap.stream = make(chan reading, limit)
 
 		// Adaptive observation buffers are limits, never sampling plans.
 		if source.Kind != Observation && source.Read != nil && source.nextPoll == nil && source.burst == nil {
@@ -517,8 +608,10 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 			tap.lanes = make([]capture, len(source.lanes))
 
 			for lane := range tap.lanes {
-				tap.lanes[lane].stream = make(chan reading, limit)
+				tap.lanes[lane].stream = captureBuffer(limit)
 			}
+		} else {
+			tap.stream = captureBuffer(limit)
 		}
 
 		if source.Kind == Observation {
@@ -528,11 +621,25 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 			var previous time.Time
 
+			tokens := make([]uint8, attempts)
+			refs := make([]*uint8, attempts)
+
+			for position := range tokens {
+				refs[position] = &tokens[position]
+			}
+
 			sources[index].observe = func(ctx context.Context, result *Result) error {
 				// Only the receiver can commit this token. Late workers,
 				// idle polls and rejected series leave readings unmarked.
-				accepted := new(uint8)
-				result.traceAccepted = []*uint8{accepted}
+				if len(refs) == 0 {
+					tap.truncated.Store(true)
+
+					return ErrUnavailable
+				}
+
+				accepted := refs[0]
+				result.traceAccepted = refs[:1:1]
+				refs = refs[1:]
 
 				offer := func(lane *capture, elapsed time.Duration, value int64, interval time.Duration) {
 					lane.push(reading{accepted: accepted, elapsed: elapsed, value: value, interval: interval})
@@ -551,6 +658,12 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 						start := previous
 						previous = end
 
+						if end.IsZero() {
+							baseline = true
+
+							return
+						}
+
 						var interval time.Duration
 
 						if !start.IsZero() {
@@ -560,21 +673,26 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 						offer(&tap.lanes[1], elapsed, int64(latency), 0)
 
+						// Only two completed polls in this window can supply a delta.
+						baseline = reset || interval <= 0 || interval > elapsed || origin.IsZero()
+
 						if source.burst.gauge {
 							// A later rejection does not roll back the probe's baseline.
 							// Keep the signed changes from this poll with its raw readings.
+							token := accepted
+
+							if baseline {
+								token = nil
+							}
+
 							for lane := range source.burst.labels {
-								tap.lanes[lane+2].push(reading{accepted: accepted, elapsed: elapsed, value: int64(current[lane]), delta: int64(delta[lane])})
+								tap.lanes[lane+2].push(reading{accepted: token, elapsed: elapsed, value: int64(current[lane]), delta: int64(delta[lane])})
 							}
 
 							return
 						}
 
-						// The probe persists across windows. Only a pair of completed
-						// polls in this window can supply a counter rate.
-						if reset || interval <= 0 || interval > elapsed || origin.IsZero() {
-							baseline = true
-
+						if baseline {
 							return
 						}
 
@@ -586,6 +704,10 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 					err := source.observe(ctx, result)
 					if baseline || errors.Is(err, errBaseline) {
 						tap.baselines.Add(1)
+
+						if errors.Is(err, errWorkloadBaseline) {
+							tap.workloadBaselines.Add(1)
+						}
 					} else if errors.Is(err, ErrInactive) && !errors.Is(err, errBackoff) {
 						tap.idle.Add(1)
 					}
@@ -713,7 +835,13 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 	schedules.Wait()
 
-	series := make([]rawSeries, 0, len(captures))
+	count := 0
+
+	for index := range captures {
+		count += max(1, len(captures[index].lanes))
+	}
+
+	series := make([]rawSeries, 0, count)
 
 	for index := range captures {
 		tap := &captures[index]
@@ -805,7 +933,7 @@ func pollSensors(ctx context.Context, registry *Registry, sensors []int, sources
 			tap := &captures[index]
 
 			scheduled := tap.attempts + tap.deferred
-			if scheduled >= sensorLimit || len(tap.stream) >= sensorLimit {
+			if scheduled >= sensorLimit || tap.written.Load() >= sensorLimit {
 				continue
 			}
 
@@ -1090,6 +1218,7 @@ func (tap *capture) statistics(trial *rawSeries) {
 	trial.Setup = tap.setup
 	trial.SetupErr = tap.setupErr
 	trial.Baselines = int(tap.baselines.Load())
+	trial.WorkloadBaselines = int(tap.workloadBaselines.Load())
 	trial.Idle = int(tap.idle.Load())
 	trial.ReadTime = time.Duration(tap.readTime.Load())
 	trial.Unresolved = tap.unresolved.Load()
@@ -1114,6 +1243,8 @@ func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 
 	switch {
 	case result.Source.burst != nil:
+		trial.Storage = result.Source.burst.storage
+		trial.Backing = result.Source.burst.backing
 		trial.Schedule = "activity"
 		trial.Expected = assessmentRounds
 	case result.Source.nextPoll != nil:
@@ -1146,7 +1277,7 @@ func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 		trial.Failure += " truncated capture"
 	}
 
-	trial.Values = make([]int64, len(tap.stream))
+	trial.Values = make([]int64, tap.written.Load())
 	trial.Accepted = make([]bool, len(trial.Values))
 	trial.Times = make([]time.Duration, len(trial.Values))
 
@@ -1156,7 +1287,9 @@ func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 	}
 
 	for position := range trial.Values {
-		item := <-tap.stream
+		item := tap.stream[position]
+		tap.stream[position] = reading{}
+
 		if item.accepted != nil {
 			trial.Accepted[position] = *item.accepted&(1<<bit) != 0
 		} else if position < len(tap.hardware) {
@@ -1183,11 +1316,11 @@ func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 }
 
 func TestBoundedCapture(t *testing.T) {
-	tap := capture{stream: make(chan reading, 1)}
+	tap := capture{stream: captureBuffer(1)}
 	tap.offer(time.Second, 42)
 	tap.offer(2*time.Second, 43)
 
-	first := <-tap.stream
+	first := tap.stream[0]
 	if !tap.truncated.Load() || first.value != 42 || first.elapsed != time.Second {
 		t.Fatal("lost the completed prefix")
 	}
@@ -1196,6 +1329,12 @@ func TestBoundedCapture(t *testing.T) {
 // Match only occupied bins. A whole hardware transaction has one read
 // time; its bytes must not masquerade as 64 separate time points.
 func alignedCorrelation(left, right *rawSeries, width time.Duration) (float64, int) {
+	stats := matchedBins(left, right, width)
+
+	return stats.correlation(), stats.count
+}
+
+func matchedBins(left, right *rawSeries, width time.Duration) pairedStats {
 	var (
 		stats pairedStats
 		one   int
@@ -1223,13 +1362,17 @@ func alignedCorrelation(left, right *rawSeries, width time.Duration) (float64, i
 
 		if !math.IsNaN(first) && !math.IsNaN(second) {
 			stats.add(first, second)
+
+			if first == second {
+				stats.matches++
+			}
 		}
 
 		one = nextLeft
 		two = nextRight
 	}
 
-	return stats.correlation(), stats.count
+	return stats
 }
 
 func (series *rawSeries) activityCounter() bool {

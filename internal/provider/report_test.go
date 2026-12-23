@@ -27,48 +27,52 @@ const (
 // Only these summaries cross the report boundary. No free-form labels,
 // device paths, error strings, sample sequences or acquisition timestamps.
 type assessmentReport struct {
-	Schema          string        `json:"schema"`
-	Target          string        `json:"target"`
-	Go              string        `json:"go"`
-	Revision        string        `json:"revision,omitempty"`
-	Timer           string        `json:"timer"`
-	Evidence        string        `json:"registry"`
-	Starts          int           `json:"starts"`
-	Windows         int           `json:"windows_per_start"`
-	Floor           int           `json:"comparison_floor"`
-	HardwareBytes   int           `json:"hardware_bytes_per_window"`
-	HardwareBin     time.Duration `json:"hardware_bin_ns"`
-	SharedBin       time.Duration `json:"shared_bin_ns"`
-	SensorLimit     int           `json:"sensor_sample_limit"`
-	SensorBudget    time.Duration `json:"window_ns"`
-	Extension       time.Duration `json:"sensor_extension_ns"`
-	Spacing         time.Duration `json:"hardware_spacing_ns"`
-	ActivitySpacing time.Duration `json:"activity_spacing_ns"`
-	TimingRounds    int           `json:"timing_rounds"`
-	ActivityRounds  int           `json:"activity_rounds"`
-	Collectors      []acquisition `json:"collectors"`
-	Trials          []summary     `json:"trials"`
+	Schema          string          `json:"schema"`
+	Target          string          `json:"target"`
+	Go              string          `json:"go"`
+	Revision        string          `json:"revision,omitempty"`
+	Timer           string          `json:"timer"`
+	Evidence        string          `json:"registry"`
+	Starts          int             `json:"starts"`
+	Windows         int             `json:"windows_per_start"`
+	Floor           int             `json:"comparison_floor"`
+	HardwareBytes   int             `json:"hardware_bytes_per_window"`
+	HardwareBin     time.Duration   `json:"hardware_bin_ns"`
+	SharedBin       time.Duration   `json:"shared_bin_ns"`
+	SensorLimit     int             `json:"sensor_sample_limit"`
+	SensorBudget    time.Duration   `json:"window_ns"`
+	Extension       time.Duration   `json:"sensor_extension_ns"`
+	Spacing         time.Duration   `json:"hardware_spacing_ns"`
+	ActivitySpacing time.Duration   `json:"activity_spacing_ns"`
+	TimingRounds    int             `json:"timing_rounds"`
+	ActivityRounds  int             `json:"activity_rounds"`
+	Collectors      []acquisition   `json:"collectors"`
+	Trials          []summary       `json:"trials"`
+	Relationships   []*relationship `json:"within_window_centered_dependencies"`
+	OmittedPairs    int             `json:"untracked_pair_windows"`
 }
 
 type acquisition struct {
 	parameters
-	Start     int            `json:"start"`
-	Window    int            `json:"window"`
-	Source    string         `json:"source"`
-	Status    string         `json:"status"`
-	Scheduled int            `json:"scheduled"`
-	Attempts  int            `json:"attempts"`
-	Deferred  int            `json:"deferred"`
-	Accepted  int            `json:"accepted"`
-	Reasons   map[string]int `json:"not_accepted,omitempty"`
-	Details   map[string]int `json:"quarantine_causes,omitempty"`
-	Baselines int            `json:"burst_baselines,omitempty"`
-	Idle      int            `json:"burst_idle_polls,omitempty"`
-	Latency   time.Duration  `json:"collection_ns"`
-	Setup     time.Duration  `json:"setup_ns,omitempty"`
-	SetupErr  string         `json:"setup_error,omitempty"`
-	ReadTime  time.Duration  `json:"hardware_read_ns,omitempty"`
-	Method    string         `json:"method,omitempty"`
+	Start             int            `json:"start"`
+	Window            int            `json:"window"`
+	Source            string         `json:"source"`
+	Storage           *storageInfo   `json:"storage_topology,omitempty"`
+	Status            string         `json:"status"`
+	Scheduled         int            `json:"scheduled"`
+	Attempts          int            `json:"attempts"`
+	Deferred          int            `json:"deferred"`
+	Accepted          int            `json:"accepted"`
+	Reasons           map[string]int `json:"not_accepted,omitempty"`
+	Details           map[string]int `json:"quarantine_causes,omitempty"`
+	Baselines         int            `json:"burst_baselines,omitempty"`
+	WorkloadBaselines int            `json:"burst_workload_baselines,omitempty"`
+	Idle              int            `json:"burst_idle_polls,omitempty"`
+	Latency           time.Duration  `json:"collection_ns"`
+	Setup             time.Duration  `json:"setup_ns,omitempty"`
+	SetupErr          string         `json:"setup_error,omitempty"`
+	ReadTime          time.Duration  `json:"hardware_read_ns,omitempty"`
+	Method            string         `json:"method,omitempty"`
 }
 
 type summary struct {
@@ -105,6 +109,7 @@ type summary struct {
 	Prediction      *float64      `json:"online_transition_hit_rate"`
 	Restart         comparison    `json:"previous_start"`
 	RestartRate     *comparison   `json:"previous_start_rate_per_second,omitempty"`
+	AcceptedRestart comparison    `json:"accepted_previous_start"`
 	Channel         string        `json:"channel_state,omitempty"`
 	AcceptedSamples int           `json:"accepted_samples"`
 	Accepted        dependencies  `json:"accepted_dependencies"`
@@ -150,22 +155,24 @@ var (
 
 func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 	result := acquisition{
-		parameters: trial.Parameters,
-		Start:      start,
-		Window:     window,
-		Source:     trial.Collector,
-		Scheduled:  trial.Attempts + trial.Deferred,
-		Attempts:   trial.Attempts,
-		Deferred:   trial.Deferred,
-		Accepted:   trial.Attempts - trial.Rejected,
-		Reasons:    trial.Reasons,
-		Details:    trial.Details,
-		Baselines:  trial.Baselines,
-		Idle:       trial.Idle,
-		Latency:    trial.Latency,
-		Setup:      trial.Setup,
-		SetupErr:   trial.SetupErr,
-		ReadTime:   trial.ReadTime,
+		parameters:        trial.Parameters,
+		Start:             start,
+		Window:            window,
+		Source:            trial.Collector,
+		Storage:           trial.Storage,
+		Scheduled:         trial.Attempts + trial.Deferred,
+		Attempts:          trial.Attempts,
+		Deferred:          trial.Deferred,
+		Accepted:          trial.Attempts - trial.Rejected,
+		Reasons:           trial.Reasons,
+		Details:           trial.Details,
+		Baselines:         trial.Baselines,
+		WorkloadBaselines: trial.WorkloadBaselines,
+		Idle:              trial.Idle,
+		Latency:           trial.Latency,
+		Setup:             trial.Setup,
+		SetupErr:          trial.SetupErr,
+		ReadTime:          trial.ReadTime,
 	}
 
 	switch trial.Method {
@@ -228,11 +235,13 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 		result.Status = "read failed"
 	case trial.Reasons["unavailable"]+trial.Reasons["counter stopped or multiplexed"] > 0:
 		result.Status = "unavailable"
+	case trial.Reasons["insufficient rate residuals"]+trial.Reasons["residuals within bracket uncertainty"] > 0:
+		result.Status = "insufficient clock variation"
 	case trial.Reasons["insufficient variation"]+trial.Reasons["shared rate or within bracket uncertainty"]+trial.Reasons["insufficient clock resolution"] > 0:
 		result.Status = "insufficient variation"
-	case trial.Reasons["inactive"] > 0:
+	case trial.Reasons["inactive"]+trial.Reasons["unchanged sensor"] > 0:
 		result.Status = "inactive"
-	case trial.Reasons["baseline"] > 0:
+	case trial.Reasons["baseline"]+trial.Reasons["workload baseline"] > 0:
 		result.Status = "baseline"
 	case trial.Reasons["resource contention"] > 0:
 		result.Status = "resource contention"
@@ -244,14 +253,21 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 }
 
 func (pair *comparison) measure(score float64) {
-	switch {
-	case pair.Count < assessmentFloor:
-		pair.Reason = "insufficient overlap"
-	case math.IsNaN(score) || math.IsInf(score, 0):
-		pair.Reason = "no variation"
-	default:
+	pair.Reason = unavailable(pair.Count, score)
+	if pair.Reason == "" {
 		pair.Correlation = new(score)
 	}
+}
+
+func unavailable(count int, score float64) string {
+	switch {
+	case count < assessmentFloor:
+		return "insufficient overlap"
+	case math.IsNaN(score) || math.IsInf(score, 0):
+		return "no variation"
+	}
+
+	return ""
 }
 
 func (trial *rawSeries) comparisonMethod() string {
@@ -268,33 +284,17 @@ func (trial *rawSeries) comparisonMethod() string {
 }
 
 func (row *dependencies) compare(trial, peer *rawSeries, name string) {
-	if trial.Base != "" && trial.Base == peer.Base || trial.Role == "poll spacing" || peer.Role == "poll spacing" {
+	if !comparablePair(trial, peer) {
 		return
 	}
 
-	// Latencies describe the read path, not activity on the device.
-	if (trial.Role == "read latency") != (peer.Role == "read latency") {
-		return
-	}
+	width := comparisonWidth(trial, peer)
+	row.include(trial, peer, name, width, matchedBins(trial, peer, width))
+}
 
-	width := 10 * time.Microsecond
-	hardware := trial.Planned > 0 && peer.Planned > 0
-
-	if hardware {
-		width = hardwareBin
-	} else if trial.Schedule != "timing" || peer.Schedule != "timing" {
-		width = sharedBin
-	}
-
-	score, overlap := alignedCorrelation(trial, peer, width)
-
-	pair := comparison{Peer: name, SharedGroup: trial.Group != "" && trial.Group == peer.Group, Bin: width, Count: overlap}
-	pair.PeerMethod = peer.comparisonMethod()
-	pair.SharedSchedule = trial.Schedule == peer.Schedule
-	pair.SharedDevice = trial.Device != "" && trial.Device == peer.Device
-	pair.SharedTimer = timerDerived(trial) && timerDerived(peer)
-
-	pair.measure(score)
+func (row *dependencies) include(trial, peer *rawSeries, name string, width time.Duration, stats pairedStats) {
+	score := stats.correlation()
+	overlap := stats.count
 
 	row.Comparison = trial.comparisonMethod()
 	row.Peers++
@@ -312,16 +312,39 @@ func (row *dependencies) compare(trial, peer *rawSeries, name string) {
 	group.Peers++
 	group.MaxOverlap = max(group.MaxOverlap, overlap)
 
-	if hardware {
-		row.Hardware = append(row.Hardware, pair)
+	// Most pairs contribute only to coverage. Allocate detailed diagnostics
+	// for hardware and the strongest comparison retained for this row.
+	hardware := trial.Planned > 0 && peer.Planned > 0
+	reason := unavailable(overlap, score)
+	strongest := reason == "" && (row.Strongest == nil || math.Abs(score) > math.Abs(*row.Strongest.Correlation))
+
+	if hardware || strongest {
+		pair := comparison{
+			Peer:           name,
+			PeerMethod:     peer.comparisonMethod(),
+			SharedGroup:    trial.Group != "" && trial.Group == peer.Group,
+			SharedSchedule: trial.Schedule == peer.Schedule,
+			SharedDevice:   trial.Device != "" && trial.Device == peer.Device,
+			SharedTimer:    timerDerived(trial) && timerDerived(peer),
+			Bin:            width,
+			Count:          overlap,
+		}
+
+		pair.measure(score)
+
+		if hardware {
+			row.Hardware = append(row.Hardware, pair)
+		}
+
+		if strongest {
+			row.Strongest = &pair
+		}
 	}
 
-	if pair.Correlation == nil {
+	if reason != "" {
 		if group.Reasons == nil {
 			group.Reasons = make(map[string]int)
 		}
-
-		reason := pair.Reason
 
 		switch {
 		case len(trial.Values) == 0 || len(peer.Values) == 0:
@@ -337,10 +360,6 @@ func (row *dependencies) compare(trial, peer *rawSeries, name string) {
 
 	row.Comparable++
 	group.Comparable++
-
-	if row.Strongest == nil || math.Abs(score) > math.Abs(*row.Strongest.Correlation) {
-		row.Strongest = &pair
-	}
 }
 
 func timerDerived(trial *rawSeries) bool {
@@ -630,13 +649,12 @@ func captureChild(t *testing.T) {
 		t.Fatal("expected private assessment pipe")
 	}
 
-	var registry Registry
-
 	sources := DiscoverContext(t.Context())
+	registry := assessmentRegistry(sources)
 	windows := make([][]rawSeries, assessmentWindows)
 
 	for index := range windows {
-		windows[index] = captureWindow(t.Context(), &registry, sources, collectionTimeout, sensorExtension, measurementNow)
+		windows[index] = captureWindow(t.Context(), registry, sources, collectionTimeout, sensorExtension, measurementNow)
 	}
 
 	err = gob.NewEncoder(os.Stdout).Encode(windows)
@@ -657,7 +675,7 @@ func TestRawCollectors(t *testing.T) {
 	}
 
 	report := assessmentReport{
-		Schema:          "rngx-descriptive-v6",
+		Schema:          "rngx-descriptive-v7",
 		Target:          runtime.GOOS + "/" + runtime.GOARCH,
 		Go:              runtime.Version(),
 		Timer:           timerName,
@@ -688,18 +706,27 @@ func TestRawCollectors(t *testing.T) {
 		report.Revision = revision
 	}
 
-	previous := make([]map[string]*rawSeries, assessmentWindows)
+	var aliases Aliases
+
+	pairs := make(map[pairKey]*relationship)
+	previous := make([]map[string]restartSeries, assessmentWindows)
 
 	for restart := range assessmentStarts {
 		windows := coldStart(t)
 
 		for window, series := range windows {
-			current := make(map[string]*rawSeries, len(series))
+			current := make(map[string]restartSeries, len(series))
 			seen := make(map[string]bool, len(series))
 			accepted := make([]rawSeries, len(series))
+			rows := make([]summary, len(series))
 
 			for index := range series {
-				accepted[index] = series[index].acceptedOnly()
+				trial := &series[index]
+				// Discovery order and availability can change between children.
+				trial.Collector = aliases.Name(trial.Base, trial.Group)
+				trial.Alias = publicName(trial, &aliases)
+
+				accepted[index] = trial.acceptedOnly()
 			}
 
 			for index := range series {
@@ -713,40 +740,27 @@ func TestRawCollectors(t *testing.T) {
 
 				var prefix []int64
 
-				if prior != nil {
-					prefix = prior.Values
+				if prior.raw != nil {
+					prefix = prior.raw.Values
 				}
 
 				row := describe(trial, prefix)
-				row.RestartRate = trial.restartRate(prior)
+				row.RestartRate = trial.restartRate(prior.raw)
+				row.AcceptedRestart = accepted[index].alignedRestart(prior.accepted)
 				row.AcceptedSamples = len(accepted[index].Values)
 				row.Start = restart + 1
 				row.Window = window + 1
 				row.Source = trial.Alias
 
-				current[trial.Name] = trial
-
-				for other := range series {
-					if other != index {
-						row.compare(trial, &series[other], series[other].Alias)
-						row.Accepted.compare(&accepted[index], &accepted[other], series[other].Alias)
-					}
-				}
-
-				report.Trials = append(report.Trials, row)
+				current[trial.Name] = restartSeries{raw: trial, accepted: &accepted[index]}
+				rows[index] = row
 			}
 
-			for index := range accepted {
-				if len(accepted[index].Values) != len(series[index].Values) {
-					clear(accepted[index].Values)
-				}
-
-				clear(series[index].Deltas)
-				series[index].Deltas = nil
-			}
+			report.compareWindow(pairs, rows, series, accepted, restart+1)
+			report.Trials = append(report.Trials, rows...)
 
 			for _, trial := range previous[window] {
-				clear(trial.Values)
+				trial.clear()
 			}
 
 			previous[window] = current
@@ -755,13 +769,13 @@ func TestRawCollectors(t *testing.T) {
 
 	for _, window := range previous {
 		for _, trial := range window {
-			clear(trial.Values)
+			trial.clear()
 		}
 	}
 
-	data, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		t.Fatal(err)
+	for _, pair := range report.Relationships {
+		pair.Raw.finish()
+		pair.Accepted.finish()
 	}
 
 	directory, err := filepath.Abs(os.TempDir())
@@ -774,7 +788,7 @@ func TestRawCollectors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = file.Write(append(data, '\n'))
+	err = json.NewEncoder(file).Encode(report)
 	closeErr := file.Close()
 
 	if err != nil || closeErr != nil {
@@ -1220,7 +1234,7 @@ func TestReportIdentities(t *testing.T) {
 		source := Source{Name: base, Group: group, Kind: Observation, Evidence: "private-id", Exclusion: "private-id"}
 		result := Result{Source: source, FreshBytes: 32}
 
-		tap := capture{stream: make(chan reading, 1)}
+		tap := capture{stream: captureBuffer(1)}
 		tap.offer(time.Second, 987654321)
 		trial := tap.series(base+lane, &result)
 
@@ -1256,7 +1270,7 @@ func TestReportEligibility(t *testing.T) {
 
 	source := Source{Name: "rdseed", Group: "cpu-rng", Kind: Physical, Origin: NativeSeed, Read: read}
 	result := Result{Source: source, FreshBytes: WindowBytes}
-	tap := capture{planned: hardwareRounds * WindowBytes, attempts: hardwareRounds, stream: make(chan reading, hardwareRounds*WindowBytes)}
+	tap := capture{planned: hardwareRounds * WindowBytes, attempts: hardwareRounds, stream: captureBuffer(hardwareRounds * WindowBytes)}
 
 	for index := range cap(tap.stream) {
 		tap.offer(time.Second, int64(index%256))

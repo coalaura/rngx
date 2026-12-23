@@ -105,10 +105,9 @@ func (probe *sensor) read(result *Result) error {
 	// than the advertised rate. Back off until a distinct value appears,
 	// then approach the device floor again on consecutive changes.
 	if digest == probe.digest {
-		ceiling := max(probe.minimum, 2*time.Second)
-		probe.interval = min(2*probe.interval, ceiling)
+		probe.interval = sensorBackoff(probe.interval, probe.minimum)
 
-		return ErrInactive
+		return errUnchanged
 	}
 
 	result.sample(end.Sub(probe.changed).Nanoseconds(), value, end.Sub(previous).Nanoseconds(), end.Sub(start).Nanoseconds())
@@ -296,6 +295,7 @@ func discoverSensors(sources []Source, root string) []Source {
 				if family == "energy" || family == "power" {
 					probe := powerProbe(item.path, family, family == "power", item.path)
 					probe.minimum = item.interval
+					probe.telemetry = true
 					probe.group = item.group
 
 					sources = append(sources, probe.source())

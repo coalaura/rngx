@@ -28,7 +28,8 @@ const (
 	windowDeviation = 288
 	longDeviation   = 576
 
-	replayBlocks = 1024
+	replayBlocks       = 1024
+	replayObservations = 256
 )
 
 type history struct {
@@ -119,7 +120,7 @@ func (state *history) checkSeries(data []byte) error {
 		return state.failure
 	}
 
-	if !state.observations.remember(data, 256) {
+	if !state.observations.remember(data, replayObservations) {
 		return state.fail(errors.New("replayed observations"))
 	}
 
@@ -395,6 +396,11 @@ func blockKey(data []byte) fingerprint {
 	return fingerprint(digest[:16])
 }
 
+func (window *replayWindow) reserve(capacity int) {
+	window.ring = make([]fingerprint, capacity)
+	window.seen = make(map[fingerprint]struct{}, capacity)
+}
+
 func (window *replayWindow) remember(data []byte, capacity int) bool {
 	key := blockKey(data)
 
@@ -403,8 +409,7 @@ func (window *replayWindow) remember(data []byte, capacity int) bool {
 	}
 
 	if window.ring == nil {
-		window.ring = make([]fingerprint, capacity)
-		window.seen = make(map[fingerprint]struct{}, capacity)
+		window.reserve(capacity)
 	}
 
 	if len(window.seen) == len(window.ring) {

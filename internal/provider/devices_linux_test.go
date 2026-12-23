@@ -187,6 +187,42 @@ func TestSensorOverlap(t *testing.T) {
 	})
 }
 
+func TestInactiveSensorRecovery(t *testing.T) {
+	probe := activity{telemetry: true, minimum: 250 * time.Millisecond}
+	start := time.Unix(1, 0)
+
+	err := probe.update(new(Result), counters{4}, start)
+	if !errors.Is(err, errBaseline) {
+		t.Fatal(err)
+	}
+
+	for index := range 10 {
+		result := new(Result)
+
+		err = probe.update(result, counters{4}, start.Add(time.Duration(index+1)*sensorCeiling))
+		if Rejection(err) != "unchanged sensor" || result.Data != nil || probe.backoff > sensorCeiling {
+			t.Fatal(err, probe.backoff)
+		}
+	}
+
+	if probe.backoff != sensorCeiling || sensorBackoff(time.Hour, time.Hour) != time.Hour {
+		t.Fatal("lost sensor bound or device floor")
+	}
+
+	for index := range 4 {
+		result := new(Result)
+
+		err = probe.update(result, counters{uint64(index + 5)}, start.Add(time.Duration(index+11)*sensorCeiling))
+		if err != nil || result.Samples != 1 {
+			t.Fatal("missed recovery", err)
+		}
+	}
+
+	if probe.backoff != probe.minimum {
+		t.Fatal("did not return to device cadence", probe.backoff)
+	}
+}
+
 func TestPerformanceWarmup(t *testing.T) {
 	set := &workingSet{size: 64 << 10, line: 64}
 

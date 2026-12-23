@@ -21,6 +21,7 @@ const (
 	maxSensors        = 128
 	sensorWorkers     = 8
 	maxPolls          = 16
+	maxHistories      = 256
 	admissionGrace    = 10 * time.Millisecond
 )
 
@@ -73,6 +74,10 @@ type Result struct {
 	multiplier      int
 	pollInterval    time.Duration
 	maxPollInterval time.Duration
+	clockResolved   int
+	clockMasked     int
+	clockDistinct   int
+	retryDelay      time.Duration
 }
 
 type response struct {
@@ -98,24 +103,28 @@ type Registry struct {
 }
 
 var (
-	ErrUnavailable  = errors.New("unavailable")
-	ErrInactive     = errors.New("insufficient activity")
-	ErrQuarantined  = errors.New("quarantined")
-	errVariation    = fmt.Errorf("%w: insufficient variation", ErrInactive)
-	errUnresolved   = fmt.Errorf("%w: insufficient clock resolution", ErrInactive)
-	errSharedClock  = fmt.Errorf("%w: shared rate or within bracket uncertainty", ErrInactive)
-	errBaseline     = fmt.Errorf("%w: baseline", ErrInactive)
-	errBackoff      = fmt.Errorf("%w: poll deferred", ErrInactive)
-	errCooling      = fmt.Errorf("%w: deferred", ErrUnavailable)
-	errBusy         = fmt.Errorf("%w: resource contention", ErrUnavailable)
-	errCapacity     = fmt.Errorf("%w: worker limit", errBusy)
-	errReserved     = fmt.Errorf("%w: device reserved", errBusy)
-	errUnscheduled  = fmt.Errorf("%w: counter stopped or multiplexed", ErrInactive)
-	processRegistry Registry
-	workers         = make(chan struct{}, maxWorkers)
-	discoverOnce    sync.Once
-	discovered      []Source
-	discoveryDone   = make(chan struct{})
+	ErrUnavailable      = errors.New("unavailable")
+	ErrInactive         = errors.New("insufficient activity")
+	ErrQuarantined      = errors.New("quarantined")
+	errVariation        = fmt.Errorf("%w: insufficient variation", ErrInactive)
+	errUnresolved       = fmt.Errorf("%w: insufficient clock resolution", ErrInactive)
+	errSharedClock      = fmt.Errorf("%w: shared rate or within bracket uncertainty", ErrInactive)
+	errClockRate        = fmt.Errorf("%w: insufficient residual variation", errSharedClock)
+	errClockBracket     = fmt.Errorf("%w: bracket uncertainty", errSharedClock)
+	errUnchanged        = fmt.Errorf("%w: unchanged sensor", ErrInactive)
+	errBaseline         = fmt.Errorf("%w: baseline", ErrInactive)
+	errWorkloadBaseline = fmt.Errorf("%w: collector workload", errBaseline)
+	errBackoff          = fmt.Errorf("%w: poll deferred", ErrInactive)
+	errCooling          = fmt.Errorf("%w: deferred", ErrUnavailable)
+	errBusy             = fmt.Errorf("%w: resource contention", ErrUnavailable)
+	errCapacity         = fmt.Errorf("%w: worker limit", errBusy)
+	errReserved         = fmt.Errorf("%w: device reserved", errBusy)
+	errUnscheduled      = fmt.Errorf("%w: counter stopped or multiplexed", ErrInactive)
+	processRegistry     Registry
+	workers             = make(chan struct{}, maxWorkers)
+	discoverOnce        sync.Once
+	discovered          []Source
+	discoveryDone       = make(chan struct{})
 )
 
 func (result *Result) sample(values ...int64) {
@@ -635,7 +644,16 @@ func (state *history) schedule(result *Result) {
 	state.misses = min(state.misses+1, 9)
 
 	if state.misses >= 3 {
-		state.retry = time.Now().Add(500 * time.Millisecond << (state.misses - 3))
+		delay := 500 * time.Millisecond << (state.misses - 3)
+
+		// Inconclusive cross-timestamps can recover as the bracket narrows.
+		// Keep retrying within a few seconds without occupying a worker.
+		if result.Source.Group == "clock" && result.Source.Name != "clock-comparison" && errors.Is(result.Err, errSharedClock) {
+			delay = min(delay, 4*time.Second)
+		}
+
+		result.retryDelay = delay
+		state.retry = time.Now().Add(delay)
 	}
 }
 
@@ -652,7 +670,7 @@ func (registry *Registry) acquire(source *Source, device string) (*history, erro
 	state := registry.states[name]
 	if state == nil {
 		// Never evict a quarantine to make room for a new identity.
-		if len(registry.states) >= 256 {
+		if len(registry.states) >= maxHistories {
 			return nil, errBusy
 		}
 

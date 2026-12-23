@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -46,7 +47,7 @@ func allocatePages(size int) (pages, error) {
 
 	length := uintptr(size)
 
-	status, _, _ := allocateMemory.Call(uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&address)), 0, uintptr(unsafe.Pointer(&length)), windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
+	status, _, _ := syscall.SyscallN(allocateMemory.Addr(), uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&address)), 0, uintptr(unsafe.Pointer(&length)), windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
 	if status != 0 {
 		return nil, windows.NTStatus(status)
 	}
@@ -66,9 +67,9 @@ func processCycles() (uint64, error) {
 
 	var cycles uint64
 
-	ok, _, err := queryCycles.Call(uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&cycles)))
+	ok, _, failure := syscall.SyscallN(queryCycles.Addr(), uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&cycles)))
 	if ok == 0 {
-		return 0, err
+		return 0, failure
 	}
 
 	return cycles, nil
@@ -148,7 +149,7 @@ func appendNative(sources []Source) []Source {
 
 			size := uintptr(count) * unsafe.Sizeof(power[0])
 
-			status, _, _ := queryPower.Call(processorInformation, 0, 0, uintptr(unsafe.Pointer(&power[0])), size)
+			status, _, _ := syscall.SyscallN(queryPower.Addr(), processorInformation, 0, 0, uintptr(unsafe.Pointer(&power[0])), size)
 			if status != 0 {
 				return counters{}, windows.NTStatus(status)
 			}
@@ -183,9 +184,9 @@ func processFaults() (counters, error) {
 
 	memory.size = uint32(unsafe.Sizeof(memory))
 
-	ok, _, err := queryMemory.Call(uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&memory)), uintptr(memory.size))
+	ok, _, failure := syscall.SyscallN(queryMemory.Addr(), uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&memory)), uintptr(memory.size))
 	if ok == 0 {
-		return counters{}, err
+		return counters{}, failure
 	}
 
 	return counters{uint64(memory.faults)}, nil

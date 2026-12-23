@@ -3,11 +3,13 @@ package provider
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -157,6 +159,102 @@ func TestStorageTopology(t *testing.T) {
 	probes := discoverActivity(nil, root, false)
 	if len(probes) != 3 || probes[0].device != probes[1].device || probes[0].device == probes[2].device {
 		t.Fatal("expected two shared members, one independent disk and no stat alias")
+	}
+}
+
+func TestPartitionedStorageStack(t *testing.T) {
+	root := t.TempDir()
+
+	stats := "1 0 0 3 2 0 0 4 5 6 7"
+	names := []string{"private-a", "private-alias", "private-b", "private-c", "private-d"}
+
+	for index, name := range names {
+		block := map[string]string{
+			"dev":       "8:" + strconv.Itoa(index),
+			"stat":      stats,
+			"device/id": "private",
+			"wwid":      "unknown",
+		}
+
+		if index < 2 {
+			block["wwid"] = "private-wwid"
+		}
+
+		if index == 2 || index == 3 {
+			block["nsid"] = strconv.Itoa(index)
+			block["device/wwid"] = "private-controller"
+			delete(block, "wwid")
+		}
+
+		fixture(t, root+"/"+name, block)
+	}
+
+	fixture(t, root+"/private-alias/private-alias1", map[string]string{"partition": "1", "holders/dm-1": ""})
+	fixture(t, root+"/private-b/private-b1", map[string]string{"partition": "1"})
+	fixture(t, root+"/dm-1", map[string]string{"holders/md0": "", "slaves/private-alias1": ""})
+	fixture(t, root+"/md0", map[string]string{"md/level": "raid1", "slaves/private-b1": "", "holders/dm-2": ""})
+	fixture(t, root+"/dm-2", map[string]string{"slaves/private-c": "", "holders/dm-1": ""})
+
+	disks := discoverActivity(nil, root, false)
+	if len(disks) != 4 || disks[0].storage.Aliases != 1 || disks[3].device == disks[0].device {
+		t.Fatal("only a confirmed alias should collapse; matching write counts are insufficient")
+	}
+
+	for _, disk := range disks[:3] {
+		info := disk.storage
+		if disk.device != disks[0].device || !info.Stack || !info.Partition || !info.Mirror {
+			t.Fatal("lost stacked dependency", info)
+		}
+	}
+
+	source := disks[0].source()
+	trial := new(capture).series(source.Name, &Result{Source: source})
+
+	var report assessmentReport
+
+	report.Collectors = append(report.Collectors, acquisitionOf(&trial, 1, 1))
+
+	series := make([]rawSeries, len(disks))
+
+	for index, disk := range disks {
+		source := disk.source()
+		series[index] = new(capture).series(source.Name+"/writes", &Result{Source: source})
+		series[index].Role = "counter delta"
+		series[index].Alias = "storage." + strconv.Itoa(index+1) + ".writes"
+	}
+
+	report.compareWindow(make(map[pairKey]*relationship), make([]summary, len(series)), series, series, 1)
+
+	if report.Relationships[0].SharedBacking != 1 || report.Relationships[2].SharedBacking != 0 {
+		t.Fatal("wrong block stack association")
+	}
+
+	data, err := json.Marshal(report)
+	if err != nil || strings.Contains(string(data), "private") || !strings.Contains(string(data), "stack_component_has_mirror") {
+		t.Fatal("invalid topology disclosure")
+	}
+}
+
+func TestStorageSharedController(t *testing.T) {
+	root := t.TempDir()
+	controller := t.TempDir()
+
+	fixture(t, controller, map[string]string{"wwid": "controller"})
+
+	for index := range 2 {
+		name := root + "/disk" + strconv.Itoa(index)
+
+		fixture(t, name, map[string]string{"dev": "8:" + strconv.Itoa(index), "stat": "1 0 0 3 2 0 0 4 5 6 7"})
+
+		err := os.Symlink(controller, name+"/device")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	disks := discoverActivity(nil, root, false)
+	if len(disks) != 2 || disks[0].device != disks[1].device || disks[0].backing == disks[1].backing || !disks[0].storage.Controller || !disks[1].storage.Controller || disks[0].storage.Stack {
+		t.Fatal("controller sharing is not a namespace alias")
 	}
 }
 

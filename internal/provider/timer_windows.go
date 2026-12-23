@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -19,7 +20,9 @@ var (
 func performanceValue(proc *windows.LazyProc) int64 {
 	var ticks int64
 
-	ok, _, _ := proc.Call(uintptr(unsafe.Pointer(&ticks)))
+	// SyscallN keeps the synchronous output on the stack. LazyProc.Call
+	// forces a heap allocation for every assessment timestamp.
+	ok, _, _ := syscall.SyscallN(proc.Addr(), uintptr(unsafe.Pointer(&ticks)))
 	if ok == 0 {
 		return 0
 	}
