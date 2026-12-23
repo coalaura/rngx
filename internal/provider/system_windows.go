@@ -76,6 +76,8 @@ func processCycles() (uint64, error) {
 }
 
 func appendNative(sources []Source) []Source {
+	sources = appendWindowsActivity(sources)
+
 	_, err := processCycles()
 	if err == nil {
 		sources = append(sources, Source{Name: "process-cycles", Group: "cpu-timing", Kind: Observation, observe: cycleDeltas})

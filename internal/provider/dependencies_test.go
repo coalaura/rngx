@@ -30,6 +30,8 @@ type relationship struct {
 	SharedGroup    bool          `json:"shared_group,omitempty"`
 	SharedSchedule bool          `json:"shared_schedule,omitempty"`
 	SharedTimer    bool          `json:"shared_timer_possible,omitempty"`
+	SharedWorkload bool          `json:"shared_workload_possible,omitempty"`
+	Overlap        bool          `json:"overlapping_counters,omitempty"`
 	SharedDevice   int           `json:"shared_device_windows,omitempty"`
 	SharedBacking  int           `json:"shared_block_stack_windows,omitempty"`
 	Seen           int           `json:"observed_windows"`
@@ -228,6 +230,8 @@ func (report *assessmentReport) compareWindow(pairs map[pairKey]*relationship, r
 					SameCollector:  first.Base == second.Base,
 					SharedSchedule: first.Schedule == second.Schedule,
 					SharedTimer:    timerDerived(first) && timerDerived(second),
+					SharedWorkload: sharedWorkload(first, second),
+					Overlap:        counterOverlap(first, second),
 					Raw:            pooled{LeftMethod: first.comparisonMethod(), RightMethod: second.comparisonMethod()},
 					Accepted:       pooled{LeftMethod: accepted[left].comparisonMethod(), RightMethod: accepted[right].comparisonMethod()},
 				}
@@ -259,6 +263,10 @@ func comparablePair(left, right *rawSeries) bool {
 	}
 
 	if left.Base != "" && left.Base == right.Base {
+		if left.Group == "pressure" && left.activityCounter() && right.activityCounter() {
+			return left.Name != right.Name
+		}
+
 		// Linux reports both interrupt and scheduler counts in one /proc/stat read.
 		switches := (left.Name == "interrupts/switches") != (right.Name == "interrupts/switches")
 
@@ -266,6 +274,54 @@ func comparablePair(left, right *rawSeries) bool {
 	}
 
 	return (left.Role == "read latency") == (right.Role == "read latency")
+}
+
+func sharedWorkload(left, right *rawSeries) bool {
+	if workloadAffected(left) && workloadAffected(right) {
+		return true
+	}
+
+	if left.Group == "network" || left.Group == "storage" {
+		left, right = right, left
+	}
+
+	switch right.Group {
+	case "network":
+		return left.Name == "softirqs/net-rx" || left.Name == "softirqs/net-tx"
+	case "storage":
+		return left.Name == "softirqs/block" || left.Base == "pressure-io" || left.Base == "memory-paging" || left.Base == "memory-swap"
+	}
+
+	return false
+}
+
+func workloadAffected(trial *rawSeries) bool {
+	// System counters can include our own scheduler, faults and reclaim.
+	// Process probes separately discard deltas crossing a workload epoch.
+	switch trial.Group {
+	case "cpu-timing", "memory", "pressure":
+		return true
+	}
+
+	return trial.Base == "clock-comparison" || trial.Base == "storage:cached-read"
+}
+
+func counterOverlap(left, right *rawSeries) bool {
+	if !left.activityCounter() || !right.activityCounter() {
+		return false
+	}
+
+	// Full pressure time is a subset of some pressure time.
+	if left.Group == "pressure" && left.Base == right.Base && left.Name != right.Name {
+		return true
+	}
+
+	if left.Base == "softirqs" {
+		left, right = right, left
+	}
+
+	// The /proc/stat total already includes every /proc/softirqs class.
+	return left.Name == "interrupts/softirq" && right.Base == "softirqs"
 }
 
 func comparisonWidth(left, right *rawSeries) time.Duration {

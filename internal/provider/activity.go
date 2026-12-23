@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	activityFloor   = 500 * time.Microsecond
-	activityCeiling = 256 * time.Millisecond
-	sensorCeiling   = 4 * time.Second
+	maxActivityDevices = 4
+	activityFloor      = 500 * time.Microsecond
+	activityCeiling    = 256 * time.Millisecond
+	sensorCeiling      = 4 * time.Second
 )
 
 type counters [4]uint64
@@ -36,6 +37,7 @@ type activity struct {
 	method    string
 	labels    []string
 	gauge     bool // non-cumulative readings, e.g. frequency
+	display   bool // sequence and timestamp must advance together
 	process   bool // cumulative accounting for rngx itself
 	epoch     uint64
 	minimum   time.Duration
@@ -179,6 +181,10 @@ func (probe *activity) update(result *Result, current counters, now time.Time) e
 
 	reset = reset || !probe.gauge && delta[0]+delta[1] > math.MaxInt64
 
+	if probe.display {
+		reset = reset || (delta[0] == 0) != (delta[1] == 0) || (delta[2] == 0) != (delta[3] == 0)
+	}
+
 	if result.tracePoll != nil {
 		result.tracePoll(result.traceAt, result.Duration, current, delta, reset)
 	}
@@ -195,7 +201,7 @@ func (probe *activity) update(result *Result, current counters, now time.Time) e
 	// completed operations on the storage and network probes.
 	changed := delta[0]|delta[1] != 0
 
-	if probe.group == "cpu-timing" {
+	if probe.group != "network" && probe.group != "storage" {
 		changed = changed || delta[2]|delta[3] != 0
 	}
 

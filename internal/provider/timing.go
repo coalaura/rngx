@@ -58,7 +58,7 @@ func appendTiming(sources []Source) []Source {
 		memorySource("large-working-set", large, sizes.line),
 	)
 
-	return appendScheduler(sources)
+	return appendTransfers(appendScheduler(sources))
 }
 
 func defaultSizes() cacheSizes {

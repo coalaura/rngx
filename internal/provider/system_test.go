@@ -11,6 +11,49 @@ import (
 	"time"
 )
 
+func TestNICCrossTimestamps(t *testing.T) {
+	measure := func(jitter, bracket uint64) Result {
+		var (
+			index  uint64
+			result Result
+		)
+
+		result.Err = captureNIC(t.Context(), &result, 10000000, 1000000000, func() (crossStamp, error) {
+			index++
+			before := 1<<62 + index*1000
+			hardware := 1<<63 + index*100001 + index*index%17*jitter
+
+			return crossStamp{before: before, hardware: hardware, after: before + bracket}, nil
+		})
+
+		return result
+	}
+
+	alias := measure(0, 0)
+	masked := measure(200, 80)
+	valid := measure(200, 0)
+
+	if !errors.Is(alias.Err, errClockRate) || !errors.Is(masked.Err, errClockBracket) || valid.Err != nil || valid.Samples != threadSamples {
+		t.Fatal(alias.Err, masked.Err, valid.Err, valid.Samples)
+	}
+
+	if tickOffset(1<<63, 1<<63) != 1e9 {
+		t.Fatal("overflow in tick conversion")
+	}
+
+	calls := 0
+
+	err := captureNIC(t.Context(), new(Result), 100, 100, func() (crossStamp, error) {
+		calls++
+
+		return crossStamp{before: 100, hardware: 100, after: 99}, nil
+	})
+
+	if !errors.Is(err, ErrUnavailable) || calls != 1 {
+		t.Fatal("accepted reversed bracket", err, calls)
+	}
+}
+
 func TestClockDomains(t *testing.T) {
 	var points [cachedSamples + 2]clockPoint
 

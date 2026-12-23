@@ -43,7 +43,7 @@ func (source Source) ProvenanceLabel() Provenance {
 
 func PublicFamily(group string) string {
 	switch group {
-	case "cpu-rng", "virtual-rng", "tpm", "clock", "cpu-timing", "kernel-hwrng", "soc-rng", "storage", "network":
+	case "cpu-rng", "virtual-rng", "tpm", "clock", "cpu-timing", "kernel-hwrng", "soc-rng", "storage", "network", "graphics", "memory", "pressure":
 		return group
 	}
 
@@ -109,6 +109,8 @@ func (source Source) ExclusionReason() string {
 
 func measurement(name, group string) (string, bool) {
 	switch name {
+	case "cache-transfer", "timer-wakeup", "memory-pages", "memory-paging", "memory-compression", "memory-swap", "pressure-cpu", "pressure-io", "pressure-memory", "softirqs":
+		return name, false
 	case "rdseed", "rdrand", "rndr", "rndrrs", "hwrng", "execution-jitter", "l1-target", "l2-target", "llc-target", "large-working-set", "goroutine-wakeup", "channel-handoff", "mutex-contention", "thread-roundtrip", "page-allocation", "page-first-touch", "page-traversal", "process-cycles", "process-faults", "process-activity", "process-performance", "process-power", "processor-power", "context-switches", "interrupts":
 		return name, false
 	case "clock-comparison":
@@ -120,7 +122,7 @@ func measurement(name, group string) (string, bool) {
 	prefix, suffix, _ := strings.Cut(name, ":")
 
 	switch prefix {
-	case "frequency", "transitions", "idle", "hwrng":
+	case "frequency", "transitions", "idle", "hwrng", "gpu", "display", "nic-clock":
 		return prefix, true
 	case "perf":
 		switch suffix {

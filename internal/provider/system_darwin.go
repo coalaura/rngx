@@ -42,6 +42,9 @@ func processUsage() (usageInfo, error) {
 
 func appendNative(sources []Source) []Source {
 	sources = appendUsage(sources)
+	sources = appendMachMemory(sources)
+	sources = appendDarwinLinks(sources)
+	sources = appendDarwinDisks(sources)
 
 	sources = appendProbe(sources, &activity{
 		name:    "process-performance",

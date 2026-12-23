@@ -248,8 +248,12 @@ func familyName(group string) string {
 	switch prefix {
 	case "cpu-rng", "virtual-rng", "soc-rng", "kernel-hwrng", "tpm":
 		return "Hardware and device generators"
-	case "cpu-timing":
+	case "cpu-timing", "memory":
 		return "CPU, memory and scheduling"
+	case "pressure":
+		return "Resource pressure"
+	case "graphics":
+		return "Graphics and display"
 	case "clock":
 		return "Clocks"
 	case "storage":
@@ -270,6 +274,10 @@ func friendlyName(alias string) string {
 	switch prefix {
 	case "rdseed", "rdrand", "rndr", "rndrrs":
 		return strings.ToUpper(prefix)
+	case "nic-clock":
+		return "NIC clock " + suffix
+	case "gpu":
+		return "GPU activity " + suffix
 	case "hwrng":
 		return strings.TrimSpace("Hardware RNG " + suffix)
 	case "tpm":

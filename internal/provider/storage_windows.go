@@ -1,0 +1,225 @@
+package provider
+
+import (
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const diskCadence = 250 * time.Millisecond
+
+type rawDiskItem struct {
+	name   *uint16
+	status uint32
+	stamp  windows.Filetime
+	first  int64
+	second int64
+	multi  uint32
+}
+
+type diskSample struct {
+	number uint32
+	lanes  uint8
+	values counters
+}
+
+type diskQuery struct {
+	mu      sync.Mutex
+	last    time.Time
+	samples [maxActivityDevices]diskSample
+	buffer  [8192]uint64
+	err     error
+}
+
+var (
+	pdh          = windows.NewLazySystemDLL("pdh.dll")
+	openQuery    = pdh.NewProc("PdhOpenQueryW")
+	addCounter   = pdh.NewProc("PdhAddEnglishCounterW")
+	collectQuery = pdh.NewProc("PdhCollectQueryData")
+	rawArray     = pdh.NewProc("PdhGetRawCounterArrayW")
+	closeQuery   = pdh.NewProc("PdhCloseQuery")
+	diskCounters = [...]string{`Disk Reads/sec`, `Disk Writes/sec`, `Disk Bytes/sec`, `% Disk Time`}
+)
+
+func (query *diskQuery) read(number uint32) (counters, error) {
+	if !query.mu.TryLock() {
+		return counters{}, errBusy
+	}
+
+	defer query.mu.Unlock()
+
+	if time.Since(query.last) >= diskCadence {
+		query.err = query.collect()
+		query.last = time.Now()
+	}
+
+	if query.err != nil {
+		return counters{}, query.err
+	}
+
+	for _, sample := range query.samples {
+		if sample.number == number && sample.lanes == 15 {
+			return sample.values, nil
+		}
+	}
+
+	return counters{}, ErrUnavailable
+}
+
+// Use the raw cumulative numerators, never PDH's interpolated rates.
+// IOCTL_DISK_PERFORMANCE would also enable system performance counters.
+func (query *diskQuery) collect() error {
+	var (
+		handle uintptr
+		fields [4]uintptr
+	)
+
+	status, _, _ := syscall.SyscallN(openQuery.Addr(), 0, 0, uintptr(unsafe.Pointer(&handle)))
+	if status != 0 {
+		return ErrUnavailable
+	}
+
+	defer syscall.SyscallN(closeQuery.Addr(), handle)
+
+	for index, counter := range diskCounters {
+		path, err := windows.UTF16PtrFromString(`\PhysicalDisk(*)\` + counter)
+		if err != nil {
+			return err
+		}
+
+		status, _, _ = syscall.SyscallN(addCounter.Addr(), handle, uintptr(unsafe.Pointer(path)), 0, uintptr(unsafe.Pointer(&fields[index])))
+		if status != 0 {
+			return ErrUnavailable
+		}
+	}
+
+	status, _, _ = syscall.SyscallN(collectQuery.Addr(), handle)
+	if status != 0 {
+		return ErrUnavailable
+	}
+
+	clear(query.samples[:])
+	defer clear(query.buffer[:])
+
+	for lane, field := range fields {
+		var count uint32
+
+		size := uint32(unsafe.Sizeof(query.buffer))
+		status, _, _ = syscall.SyscallN(rawArray.Addr(), field, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&query.buffer)))
+
+		if status != 0 || uintptr(size) > unsafe.Sizeof(query.buffer) || uintptr(count) > uintptr(size)/unsafe.Sizeof(rawDiskItem{}) {
+			return ErrUnavailable
+		}
+
+		items := unsafe.Slice((*rawDiskItem)(unsafe.Pointer(&query.buffer)), count)
+
+		for index := range items {
+			item := &items[index]
+			if item.status > 1 || item.first < 0 {
+				continue
+			}
+
+			base := uintptr(unsafe.Pointer(&query.buffer))
+
+			offset := uintptr(unsafe.Pointer(item.name)) - base
+			if offset >= uintptr(size) || offset%2 != 0 {
+				return ErrUnavailable
+			}
+
+			name := unsafe.Slice(item.name, (uintptr(size)-offset)/2)
+
+			number, ok := diskNumber(name)
+			if ok {
+				query.record(number, lane, uint64(item.first))
+			}
+		}
+	}
+
+	return nil
+}
+
+func (query *diskQuery) record(number uint32, lane int, value uint64) {
+	for index := range query.samples {
+		sample := &query.samples[index]
+		if sample.lanes == 0 && lane == 0 {
+			sample.number = number
+		} else if sample.lanes == 0 || sample.number != number {
+			continue
+		}
+
+		if sample.lanes&(1<<lane) != 0 {
+			sample.lanes = 255 // ambiguous device mapping
+
+			return
+		}
+
+		sample.values[lane] = value
+		sample.lanes |= 1 << lane
+
+		return
+	}
+}
+
+func appendWindowsDisks(sources []Source) []Source {
+	if openQuery.Find() != nil || addCounter.Find() != nil || collectQuery.Find() != nil || rawArray.Find() != nil || closeQuery.Find() != nil {
+		return sources
+	}
+
+	query := new(diskQuery)
+
+	err := query.collect()
+	if err != nil {
+		return sources
+	}
+
+	query.last = time.Now()
+
+	for _, sample := range query.samples {
+		if sample.lanes != 15 {
+			continue
+		}
+
+		number := sample.number
+
+		probe := &activity{
+			name:    "storage:" + strconv.FormatUint(uint64(number), 10),
+			group:   "storage",
+			device:  "physical-disk-query",
+			storage: &storageInfo{Incomplete: true},
+			method:  "PDH PhysicalDisk",
+			minimum: diskCadence,
+			labels:  []string{"reads", "writes", "bytes", "service-100ns"},
+			read: func() (counters, error) {
+				return query.read(number)
+			},
+		}
+
+		sources = append(sources, probe.source())
+	}
+
+	return sources
+}
+
+// PhysicalDisk instances start with the drive number, optionally followed
+// by mount names. Ignore _Total, partitions and nonnumeric instances.
+func diskNumber(name []uint16) (uint32, bool) {
+	var number uint32
+
+	for index, digit := range name {
+		if digit == 0 || digit == ' ' {
+			return number, index != 0
+		}
+
+		if index >= 6 || digit < '0' || digit > '9' {
+			break
+		}
+
+		number = number*10 + uint32(digit-'0')
+	}
+
+	return 0, false
+}

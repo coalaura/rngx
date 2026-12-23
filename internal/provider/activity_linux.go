@@ -13,10 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const (
-	maxActivityDevices = 4
-	networkRoot        = "/sys/class/net"
-)
+const networkRoot = "/sys/class/net"
 
 func appendActivity(sources []Source) []Source {
 	for _, probe := range activityDevices() {

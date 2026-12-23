@@ -495,7 +495,7 @@ func timingCapacity(source *Source) int {
 		return memorySamples * timingRounds
 	case "goroutine-wakeup", "channel-handoff", "mutex-contention":
 		return schedulerSamples * timingRounds
-	case "thread-roundtrip", "page-allocation", "page-first-touch":
+	case "thread-roundtrip", "page-allocation", "page-first-touch", "cache-transfer", "timer-wakeup":
 		return threadSamples * timingRounds
 	case "clock-comparison", "storage:cached-read", "process-cycles":
 		return cachedSamples * timingRounds
@@ -1235,6 +1235,11 @@ func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 
 	trial.Group = result.Source.Group
 	trial.Device = result.Source.pollKey
+
+	if trial.Device == "" && strings.HasPrefix(trial.Group, "telemetry:") {
+		trial.Device = trial.Group
+	}
+
 	trial.Base = result.Source.Name
 	trial.Kind = result.Source.Kind
 	trial.Assurance = result.Assurance()

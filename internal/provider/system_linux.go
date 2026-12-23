@@ -11,8 +11,10 @@ import (
 
 func appendNative(sources []Source) []Source {
 	sources = appendUsage(sources)
+	sources = appendKernelActivity(sources)
 	sources = appendProbe(sources, &activity{
 		name:   "interrupts",
+		device: "kernel-interrupts",
 		group:  "cpu-timing",
 		method: "/proc/stat, interrupt and scheduler deltas",
 		labels: []string{"irq", "softirq", "switches", "forks"},
@@ -39,7 +41,11 @@ func procReader() func() (counters, error) {
 }
 
 func readSystemStat(buffer []byte) ([]byte, error) {
-	file, err := os.Open("/proc/stat")
+	return readProc("/proc/stat", buffer)
+}
+
+func readProc(path string, buffer []byte) ([]byte, error) {
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}

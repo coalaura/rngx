@@ -42,7 +42,7 @@ func appendDevices(sources []Source) []Source {
 		}
 	}
 
-	return appendSensors(appendActivity(sources))
+	return appendSensors(appendGraphics(appendActivity(sources)))
 }
 
 func attribute(path string) string {

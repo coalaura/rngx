@@ -141,6 +141,8 @@ type comparison struct {
 	SharedSchedule bool          `json:"shared_schedule,omitempty"`
 	SharedDevice   bool          `json:"shared_device,omitempty"`
 	SharedTimer    bool          `json:"shared_timer_possible,omitempty"`
+	SharedWorkload bool          `json:"shared_workload_possible,omitempty"`
+	Overlap        bool          `json:"overlapping_counters,omitempty"`
 	Bin            time.Duration `json:"bin_ns,omitempty"`
 	Count          int           `json:"overlap"`
 	Correlation    *float64      `json:"r"`
@@ -176,6 +178,12 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 	}
 
 	switch trial.Method {
+	case "NIC cross timestamp", "PSI cumulative stalls", "per-category softirqs", "vmstat", "GPU busy percentage", "DRM CRTC sequence":
+		result.Method = trial.Method
+	case "GetPerformanceInfo", "IP Helper interface statistics", "PDH PhysicalDisk", "DWM composition timing":
+		result.Method = trial.Method
+	case "Darwin route iflist2", "IOKit block statistics", "Mach host_statistics64":
+		result.Method = trial.Method
 	case "PTP precise", "PTP extended", "PTP bracketed", "mixed", "sensor change", "hardware bytes":
 		result.Method = trial.Method
 	case "block completions and service ms, change intervals ns":
@@ -196,7 +204,7 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 			switch suffix {
 			case "", "pointer walk", "private allocation", "private first write", "cached executable preadv2 NOWAIT":
 				result.Method = trial.Method
-			case "condition wake and acknowledge", "channel round trip", "channel round trip, locked threads", "contested mutex transfer":
+			case "condition wake and acknowledge", "channel round trip", "channel round trip, locked threads", "contested mutex transfer", "atomic ownership round trip", "wakeup error change":
 				result.Method = trial.Method
 			}
 		}
@@ -326,6 +334,8 @@ func (row *dependencies) include(trial, peer *rawSeries, name string, width time
 			SharedSchedule: trial.Schedule == peer.Schedule,
 			SharedDevice:   trial.Device != "" && trial.Device == peer.Device,
 			SharedTimer:    timerDerived(trial) && timerDerived(peer),
+			SharedWorkload: sharedWorkload(trial, peer),
+			Overlap:        counterOverlap(trial, peer),
 			Bin:            width,
 			Count:          overlap,
 		}
@@ -366,6 +376,15 @@ func timerDerived(trial *rawSeries) bool {
 	switch trial.Role {
 	case "duration", "read latency", "phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns":
 		return true
+	}
+
+	if trial.activityCounter() {
+		switch {
+		case trial.Group == "pressure", strings.HasPrefix(trial.Base, "display:"):
+			return true
+		case strings.HasSuffix(trial.Name, "/service-ns"), strings.HasSuffix(trial.Name, "/service-100ns"), strings.HasSuffix(trial.Name, "-ms"):
+			return true
+		}
 	}
 
 	return timedPerformance(trial.Base)
@@ -593,6 +612,10 @@ func publicName(trial *rawSeries, aliases *Aliases) string {
 	lane := strings.TrimPrefix(trial.Name, trial.Base+"/")
 
 	switch lane {
+	case "busy-percent", "refreshes", "vblank-ns", "vblank-qpc", "frames", "compose-qpc", "bytes", "service-ns", "service-100ns":
+	case "some-us", "full-us", "timer", "net-rx", "net-tx", "block":
+	case "nr_free_pages", "nr_anon_pages", "nr_dirty", "nr_writeback", "pgpgin", "pgpgout", "pgsteal_kswapd", "pgsteal_direct", "pswpin", "pswpout", "zswpin", "zswpout", "zswpwb":
+	case "available", "committed", "cached", "kernel-paged", "free", "active", "inactive", "wired", "pageins", "pageouts", "reactivated", "purged", "compressed", "decompressed", "swapins", "swapouts":
 	case "phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns", "read-ns", "poll-ns":
 	case "rx-packets", "tx-packets", "rx-bytes", "tx-bytes", "reads", "writes", "read-ms", "write-ms":
 	case "irq", "softirq", "switches", "forks", "entries", "power", "energy", "kHz", "transitions", "residency-us":
