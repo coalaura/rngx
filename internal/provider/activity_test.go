@@ -194,6 +194,56 @@ func TestActivityRounds(t *testing.T) {
 	})
 }
 
+func TestAssessmentGaugeInputs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		probe := activity{name: "gauge", gauge: true, labels: []string{"varying", "mostly-constant-change"}}
+		source := probe.source()
+		polls := 0
+
+		source.observe = func(_ context.Context, result *Result) error {
+			polls++
+
+			// Reject the second burst after two updates to the probe's state.
+			if polls == maxPolls+3 {
+				return ErrUnavailable
+			}
+
+			now := time.Now()
+			result.traceAt = now
+			value := 100000 - polls*polls
+
+			return probe.update(result, counters{uint64(value), uint64(polls)}, now)
+		}
+
+		series := assess(t.Context(), []Source{source})
+		raw := &series[2]
+		accepted := raw.acceptedOnly()
+		sibling := series[3].acceptedOnly()
+
+		if len(raw.Values) < assessmentFloor || len(accepted.Values) != len(raw.Values)-3 || raw.Accepted[0] || raw.Accepted[maxPolls] || raw.Accepted[maxPolls+1] {
+			t.Fatal("baseline or rejected burst changed acceptance", raw.Accepted)
+		}
+
+		// Only the burst immediately after the failure has varying deltas
+		// on the second lane: a jump of two, then single steps.
+		if len(series[3].Values) != len(raw.Values) || len(sibling.Values) != maxPolls || sibling.Values[0] != 2 || sibling.Times[0] != raw.Times[maxPolls+2] {
+			t.Fatal("incorrect per-burst omission mask", series[3].Values, sibling.Values)
+		}
+
+		for index, value := range accepted.Values {
+			position := index + 1
+			if position >= maxPolls {
+				position += 2
+			}
+
+			want := raw.Values[position] - raw.Values[position-1]
+			if value != want || value >= 0 || accepted.Times[index] != raw.Times[position] {
+				t.Fatalf("poll %d: got %d, want signed input %d at its acquisition time", position, value, want)
+			}
+		}
+	})
+}
+
 func TestAssessmentCounterWindows(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var (

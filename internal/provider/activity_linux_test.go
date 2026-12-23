@@ -282,9 +282,9 @@ func TestActivitySeries(t *testing.T) {
 		var observed []counters
 
 		sources[0].observe = func(ctx context.Context, result *Result) error {
-			result.tracePoll = func(_ time.Time, _ time.Duration, values counters, reset bool) {
+			result.tracePoll = func(_ time.Time, _ time.Duration, _, delta counters, reset bool) {
 				if !reset {
-					observed = append(observed, values)
+					observed = append(observed, delta)
 				}
 			}
 

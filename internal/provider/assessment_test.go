@@ -66,6 +66,7 @@ type rawSeries struct {
 	Evidence   string
 	Times      []time.Duration
 	Values     []int64
+	Deltas     []int64         // Signed activity gauge inputs at accepted positions in Values.
 	Intervals  []time.Duration // Acquisition intervals for cumulative activity deltas only.
 	Accepted   []bool          // Aligned with Values, after acquisition and series checks.
 }
@@ -81,6 +82,7 @@ type reading struct {
 	accepted *uint8
 	elapsed  time.Duration
 	value    int64
+	delta    int64
 	interval time.Duration
 }
 
@@ -544,7 +546,7 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 				if source.burst != nil {
 					var baseline bool
 
-					result.tracePoll = func(end time.Time, latency time.Duration, values counters, reset bool) {
+					result.tracePoll = func(end time.Time, latency time.Duration, current, delta counters, reset bool) {
 						elapsed := end.Sub(origin)
 						start := previous
 						previous = end
@@ -558,18 +560,26 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 						offer(&tap.lanes[1], elapsed, int64(latency), 0)
 
-						// The probe persists across windows. Only a pair of completed
-						// polls in this window can supply a delta and its denominator.
 						if source.burst.gauge {
-							interval = 0
-						} else if reset || interval <= 0 || interval > elapsed || origin.IsZero() {
+							// A later rejection does not roll back the probe's baseline.
+							// Keep the signed changes from this poll with its raw readings.
+							for lane := range source.burst.labels {
+								tap.lanes[lane+2].push(reading{accepted: accepted, elapsed: elapsed, value: int64(current[lane]), delta: int64(delta[lane])})
+							}
+
+							return
+						}
+
+						// The probe persists across windows. Only a pair of completed
+						// polls in this window can supply a counter rate.
+						if reset || interval <= 0 || interval > elapsed || origin.IsZero() {
 							baseline = true
 
 							return
 						}
 
 						for lane := range source.burst.labels {
-							offer(&tap.lanes[lane+2], elapsed, int64(values[lane]), interval)
+							offer(&tap.lanes[lane+2], elapsed, int64(delta[lane]), interval)
 						}
 					}
 
@@ -1140,6 +1150,11 @@ func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 	trial.Accepted = make([]bool, len(trial.Values))
 	trial.Times = make([]time.Duration, len(trial.Values))
 
+	burst := result.Source.burst
+	if burst != nil && burst.gauge && bit < len(burst.labels) {
+		trial.Deltas = make([]int64, len(trial.Values))
+	}
+
 	for position := range trial.Values {
 		item := <-tap.stream
 		if item.accepted != nil {
@@ -1150,6 +1165,10 @@ func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 
 		trial.Times[position] = item.elapsed
 		trial.Values[position] = item.value
+
+		if trial.Deltas != nil && trial.Accepted[position] {
+			trial.Deltas[position] = item.delta
+		}
 
 		if item.interval > 0 {
 			if trial.Intervals == nil {
@@ -1218,7 +1237,7 @@ func (series *rawSeries) activityCounter() bool {
 }
 
 func (series *rawSeries) validDelta(index int) bool {
-	return index < len(series.Intervals) && index < len(series.Times) && series.Values[index] >= 0 && series.Intervals[index] > 0 && series.Intervals[index] <= series.Times[index]
+	return index < len(series.Intervals) && index < len(series.Times) && index < len(series.Values) && series.Values[index] >= 0 && series.Intervals[index] > 0 && series.Intervals[index] <= series.Times[index]
 }
 
 func binMean(series *rawSeries, start int, width time.Duration) (float64, int) {

@@ -66,7 +66,7 @@ type Result struct {
 	// Optional synchronous diagnostic tap. The record is borrowed.
 	trace           func(int64, []byte)
 	traceAt         time.Time // Acquisition time for observations decoded in batches.
-	tracePoll       func(time.Time, time.Duration, counters, bool)
+	tracePoll       func(end time.Time, latency time.Duration, current, delta counters, reset bool)
 	traceAccepted   []*uint8
 	omitted         uint8
 	technique       string // Stable part of Method, excluding calibration parameters.

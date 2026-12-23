@@ -129,6 +129,7 @@ type coverage struct {
 }
 
 type comparison struct {
+	Method         string        `json:"method,omitempty"`
 	Peer           string        `json:"peer,omitempty"`
 	PeerMethod     string        `json:"peer_method,omitempty"`
 	SharedGroup    bool          `json:"shared_group,omitempty"`
@@ -254,8 +255,13 @@ func (pair *comparison) measure(score float64) {
 }
 
 func (trial *rawSeries) comparisonMethod() string {
-	if trial.activityCounter() {
+	switch {
+	case trial.activityCounter():
 		return "counter rate (sum of deltas / sum of elapsed seconds per completion bin)"
+	case trial.Role == "signed gauge delta":
+		return "signed gauge delta (bin mean)"
+	case trial.Role == "device value":
+		return "absolute device value (bin mean)"
 	}
 
 	return "bin mean"
@@ -350,15 +356,26 @@ func timerDerived(trial *rawSeries) bool {
 // mean or elapsed-time denominator of a bin containing accepted data.
 func (trial *rawSeries) acceptedOnly() rawSeries {
 	filtered := *trial
+	values := trial.Values
+
+	if trial.Schedule == "activity" && trial.Role == "device value" {
+		filtered.Role = "signed gauge delta"
+		filtered.Deltas = nil
+		values = trial.Deltas
+	}
+
+	limit := min(len(values), len(trial.Values), len(trial.Times), len(trial.Accepted))
 	count := 0
 
-	for _, accepted := range trial.Accepted {
+	for _, accepted := range trial.Accepted[:limit] {
 		if accepted {
 			count++
 		}
 	}
 
-	if count == len(trial.Values) && count == len(trial.Times) {
+	if count == len(values) && count == len(trial.Times) {
+		filtered.Values = values
+
 		return filtered
 	}
 
@@ -370,7 +387,7 @@ func (trial *rawSeries) acceptedOnly() rawSeries {
 		filtered.Intervals = make([]time.Duration, count)
 	}
 
-	for index := range min(len(trial.Values), len(trial.Times), len(trial.Accepted)) {
+	for index := range limit {
 		if !trial.Accepted[index] {
 			continue
 		}
@@ -379,39 +396,29 @@ func (trial *rawSeries) acceptedOnly() rawSeries {
 			filtered.Intervals[len(filtered.Values)] = trial.Intervals[index]
 		}
 
-		filtered.Values = append(filtered.Values, trial.Values[index])
+		filtered.Values = append(filtered.Values, values[index])
 		filtered.Times = append(filtered.Times, trial.Times[index])
 	}
 
 	return filtered
 }
 
-// Preserve the same prefix positions as previous_start. Missing intervals
-// remove pairs, never shift subsequent observations against the other start.
+// Times are relative to each window's origin. A missed poll or a fresh
+// baseline must not shift later completions against the previous start.
 func (trial *rawSeries) restartRate(previous *rawSeries) *comparison {
 	if !trial.activityCounter() {
 		return nil
 	}
 
-	var (
-		stats pairedStats
-		pair  comparison
-	)
+	pair := comparison{Method: trial.comparisonMethod(), Bin: sharedBin}
+
+	score := math.NaN()
 
 	if previous != nil && previous.activityCounter() {
-		for index := range min(len(trial.Values), len(previous.Values)) {
-			if !trial.validDelta(index) || !previous.validDelta(index) {
-				continue
-			}
-
-			left := float64(previous.Values[index]) / float64(previous.Intervals[index])
-			right := float64(trial.Values[index]) / float64(trial.Intervals[index])
-			stats.add(left*float64(time.Second), right*float64(time.Second))
-		}
+		score, pair.Count = alignedCorrelation(previous, trial, pair.Bin)
 	}
 
-	pair.Count = stats.count
-	pair.measure(stats.correlation())
+	pair.measure(score)
 
 	return &pair
 }
@@ -477,6 +484,7 @@ func describe(trial *rawSeries, prior []int64) summary {
 		row.Rate = new(float64(count) / duration.Seconds())
 	}
 
+	row.Restart.Method = "raw positional"
 	row.Restart.Count = min(len(prior), len(values))
 	row.Restart.measure(correlation(prior, values))
 
@@ -649,7 +657,7 @@ func TestRawCollectors(t *testing.T) {
 	}
 
 	report := assessmentReport{
-		Schema:          "rngx-descriptive-v5",
+		Schema:          "rngx-descriptive-v6",
 		Target:          runtime.GOOS + "/" + runtime.GOARCH,
 		Go:              runtime.Version(),
 		Timer:           timerName,
@@ -732,6 +740,9 @@ func TestRawCollectors(t *testing.T) {
 				if len(accepted[index].Values) != len(series[index].Values) {
 					clear(accepted[index].Values)
 				}
+
+				clear(series[index].Deltas)
+				series[index].Deltas = nil
 			}
 
 			for _, trial := range previous[window] {
@@ -865,6 +876,106 @@ func TestCounterDependencies(t *testing.T) {
 
 	if limited.Comparable != 0 || limited.Coverage["activity"].Reasons["insufficient overlap"] != 1 {
 		t.Fatal("missing interval must not satisfy the overlap floor", limited)
+	}
+}
+
+func TestRestartCompletionBins(t *testing.T) {
+	previous := rawSeries{Schedule: "activity", Role: "counter delta"}
+	current := previous
+
+	// Lose the first bin in one start and a middle bin in the other.
+	// Two uneven polls in the current start have the same aggregate rate
+	// as the previous start, but very different individual rates.
+	for index := range assessmentFloor + 2 {
+		start := time.Duration(index) * sharedBin
+		rate := int64(1 + index*7%13)
+
+		if index != 0 {
+			previous.Times = append(previous.Times, start+200*time.Millisecond)
+			previous.Intervals = append(previous.Intervals, 200*time.Millisecond)
+			previous.Values = append(previous.Values, rate*200)
+		}
+
+		if index != assessmentFloor/2 {
+			first := time.Duration(25+index%3*25) * time.Millisecond
+			current.Times = append(current.Times, start+first, start+150*time.Millisecond)
+			current.Intervals = append(current.Intervals, first, 150*time.Millisecond-first)
+			current.Values = append(current.Values, 0, rate*150)
+		}
+	}
+
+	raw := describe(&current, previous.Values).Restart
+	if raw.Method != "raw positional" || raw.Bin != 0 || raw.Count != len(previous.Values) || raw.Match == nil || *raw.Match != agreement(previous.Values, current.Values) {
+		t.Fatal("lost positional restart statistics", raw)
+	}
+
+	rates := current.restartRate(&previous)
+	if rates.Method != current.comparisonMethod() || rates.Bin != sharedBin || rates.Count != assessmentFloor || rates.Correlation == nil || math.Abs(*rates.Correlation-1) > 1e-12 {
+		t.Fatal("misaligned restart rates", rates)
+	}
+
+	previous.Intervals[0] = previous.Times[0] + 1
+
+	rates = current.restartRate(&previous)
+	if rates.Count != assessmentFloor-1 || rates.Correlation != nil || rates.Reason != "insufficient overlap" {
+		t.Fatal("invalid interval supplied overlap", rates)
+	}
+
+	previous.Intervals = nil
+
+	rates = current.restartRate(&previous)
+	if rates.Count != 0 || rates.Correlation != nil || rates.Reason != "insufficient overlap" {
+		t.Fatal("missing intervals supplied overlap", rates)
+	}
+}
+
+func TestGaugeDependencies(t *testing.T) {
+	gauge := func(name string, period int) rawSeries {
+		trial := rawSeries{Base: name, Schedule: "activity", Role: "device value"}
+		value := int64(1000)
+
+		for index := range assessmentFloor {
+			delta := int64(-1 + 6*(index/period%2))
+			value += delta
+			trial.Times = append(trial.Times, time.Duration(index+1)*sharedBin)
+			trial.Values = append(trial.Values, value)
+			trial.Deltas = append(trial.Deltas, delta)
+			trial.Accepted = append(trial.Accepted, true)
+		}
+
+		return trial
+	}
+
+	left := gauge("left", 1)
+	peer := gauge("peer", 2)
+
+	accepted := left.acceptedOnly()
+	other := peer.acceptedOnly()
+
+	row := describe(&left, nil)
+	row.compare(&left, &peer, peer.Base)
+	row.Accepted.compare(&accepted, &other, peer.Base)
+
+	if row.Strongest == nil || *row.Strongest.Correlation < 0.98 || row.Accepted.Strongest == nil || math.Abs(*row.Accepted.Strongest.Correlation) > 1e-12 {
+		t.Fatal("absolute gauge trend leaked into signed inputs", row.Strongest, row.Accepted.Strongest)
+	}
+
+	if row.Comparison != "absolute device value (bin mean)" || row.Strongest.PeerMethod != row.Comparison || row.Accepted.Comparison != "signed gauge delta (bin mean)" || row.Accepted.Strongest.PeerMethod != row.Accepted.Comparison {
+		t.Fatal("missing gauge representations", row.Comparison, row.Accepted.Comparison)
+	}
+
+	left.Deltas = nil
+
+	missing := left.acceptedOnly()
+	if len(missing.Values) != 0 || len(missing.Times) != 0 {
+		t.Fatal("substituted readings for missing gauge inputs")
+	}
+
+	left.Schedule = "sensor"
+
+	sensor := left.acceptedOnly()
+	if len(sensor.Values) != assessmentFloor || sensor.Values[0] != 999 || sensor.comparisonMethod() != row.Comparison {
+		t.Fatal("lost absolute sensor inputs", sensor.Values)
 	}
 }
 

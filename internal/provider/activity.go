@@ -159,13 +159,7 @@ func (probe *activity) update(result *Result, current counters, now time.Time) e
 	reset = reset || !probe.gauge && delta[0]+delta[1] > math.MaxInt64
 
 	if result.tracePoll != nil {
-		values := delta
-
-		if probe.gauge {
-			values = current
-		}
-
-		result.tracePoll(result.traceAt, result.Duration, values, reset)
+		result.tracePoll(result.traceAt, result.Duration, current, delta, reset)
 	}
 
 	if reset {
