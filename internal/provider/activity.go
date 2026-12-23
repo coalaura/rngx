@@ -18,6 +18,12 @@ const (
 
 type counters [4]uint64
 
+type counterSnapshot struct {
+	values    counters
+	stamp     time.Time // Provider time, used only for intervals between snapshots.
+	completed time.Time // Shared query completion on the assessment clock.
+}
+
 type storageInfo struct {
 	Aliases    int  `json:"aliases_removed,omitempty"`
 	Controller bool `json:"shared_controller,omitempty"`
@@ -38,11 +44,13 @@ type activity struct {
 	labels    []string
 	gauge     bool // non-cumulative readings, e.g. frequency
 	display   bool // sequence and timestamp must advance together
+	periods   [2]uint64
 	process   bool // cumulative accounting for rngx itself
 	epoch     uint64
 	minimum   time.Duration
 	telemetry bool
 	read      func() (counters, error)
+	snapshot  func() (counterSnapshot, error)
 	prior     counters
 	last      time.Time
 	measured  time.Time
@@ -103,6 +111,10 @@ func (probe *activity) observe(ctx context.Context, result *Result) error {
 
 	probe.retry = time.Time{}
 
+	if probe.snapshot != nil {
+		return probe.observeSnapshot(ctx, result)
+	}
+
 	var started time.Time
 
 	if result.tracePoll != nil {
@@ -152,19 +164,64 @@ func (probe *activity) observe(ctx context.Context, result *Result) error {
 	return err
 }
 
+func (probe *activity) observeSnapshot(ctx context.Context, result *Result) error {
+	started := measurementNow()
+	snapshot, err := probe.snapshot()
+	result.Duration = measurementNow().Sub(started)
+
+	probe.retry = time.Now().Add(probe.minimum)
+
+	if err != nil {
+		if !errors.Is(err, errBackoff) && !errors.Is(err, errBusy) {
+			probe.last = time.Time{}
+		}
+
+		return err
+	}
+
+	err = ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	// A backwards step can be an old cache entry. Discard both endpoints
+	// so a return to the original timestamp cannot create another delta.
+	if snapshot.stamp.IsZero() || snapshot.completed.IsZero() || !probe.last.IsZero() && snapshot.stamp.Before(probe.measured) {
+		probe.last = time.Time{}
+
+		return errBaseline
+	}
+
+	if !probe.last.IsZero() && snapshot.stamp.Equal(probe.measured) {
+		return errBackoff
+	}
+
+	probe.retry = time.Time{}
+	result.traceAt = snapshot.completed
+
+	return probe.updateAt(result, snapshot.values, time.Now(), snapshot.stamp)
+}
+
 func (probe *activity) update(result *Result, current counters, now time.Time) error {
+	measured := now
+
+	if !result.traceAt.IsZero() {
+		measured = result.traceAt
+	}
+
+	return probe.updateAt(result, current, now, measured)
+}
+
+func (probe *activity) updateAt(result *Result, current counters, polled, now time.Time) error {
 	previous := probe.measured
 	prior := probe.prior
 
 	reset := probe.last.IsZero()
-	probe.last = now
+
+	probe.last = polled
 	probe.prior = current
-
-	if !result.traceAt.IsZero() {
-		now = result.traceAt
-	}
-
 	probe.measured = now
+
 	reset = reset || !now.After(previous)
 
 	var delta counters
@@ -182,10 +239,14 @@ func (probe *activity) update(result *Result, current counters, now time.Time) e
 	reset = reset || !probe.gauge && delta[0]+delta[1] > math.MaxInt64
 
 	if probe.display {
-		reset = reset || (delta[0] == 0) != (delta[1] == 0) || (delta[2] == 0) != (delta[3] == 0)
+		reset = reset || !probe.displayPeriods(&delta)
+		if reset {
+			probe.periods = [2]uint64{}
+		}
 	}
 
 	if result.tracePoll != nil {
+		result.acquisitionInterval = now.Sub(previous)
 		result.tracePoll(result.traceAt, result.Duration, current, delta, reset)
 	}
 
@@ -241,6 +302,36 @@ func (probe *activity) update(result *Result, current counters, now time.Time) e
 	probe.backoff = max(activityFloor, probe.backoff/2)
 
 	return nil
+}
+
+// Each timestamp belongs to its own sequence, including when composition
+// stops while scanout continues. A zero period denotes no completed event.
+func (probe *activity) displayPeriods(delta *counters) bool {
+	for pair := range probe.periods {
+		count := delta[2*pair]
+		ticks := delta[2*pair+1]
+
+		if count == 0 && ticks == 0 {
+			continue
+		}
+
+		if count == 0 || ticks < count {
+			return false
+		}
+
+		// Both deltas fit in int64. Even a perfectly periodic fractional
+		// period can round to adjacent ticks as the polling phase changes.
+		period := (ticks + count/2) / count
+		previous := probe.periods[pair]
+
+		if previous == 0 || max(period, previous)-min(period, previous) > 1 {
+			probe.periods[pair] = period
+		}
+
+		delta[2*pair+1] = probe.periods[pair]
+	}
+
+	return true
 }
 
 func sensorBackoff(interval, minimum time.Duration) time.Duration {

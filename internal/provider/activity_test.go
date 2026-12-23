@@ -336,6 +336,110 @@ func TestAssessmentCounterWindows(t *testing.T) {
 	})
 }
 
+func TestSnapshotFreshness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var snapshot counterSnapshot
+
+		probe := activity{
+			group:   "storage",
+			minimum: time.Second,
+			snapshot: func() (counterSnapshot, error) {
+				return snapshot, nil
+			},
+		}
+
+		poll := func(stamp time.Time, count uint64, want error) Result {
+			t.Helper()
+
+			time.Sleep(time.Second)
+
+			snapshot = counterSnapshot{values: counters{count}, stamp: stamp, completed: time.Now()}
+
+			var result Result
+
+			err := probe.observe(t.Context(), &result)
+			if !errors.Is(err, want) || want != nil && result.Samples != 0 {
+				t.Fatal(count, err, want, result.Samples)
+			}
+
+			return result
+		}
+
+		start := time.Now()
+
+		poll(start, 10, errBaseline)
+		poll(start, 999, errBackoff)
+
+		fresh := poll(start.Add(3*time.Second), 16, nil)
+
+		if binary.LittleEndian.Uint64(fresh.Data[16:]) != uint64(3*time.Second) || binary.LittleEndian.Uint64(fresh.Data[24:]) != 6 {
+			t.Fatal("duplicate changed baseline or used delivery spacing")
+		}
+
+		poll(start, 17, errBaseline)
+		poll(start.Add(3*time.Second), 17, errBaseline)
+		poll(time.Time{}, 18, errBaseline)
+		poll(start.Add(4*time.Second), 19, errBaseline)
+		poll(start.Add(5*time.Second), 20, nil)
+	})
+}
+
+func TestSnapshotAssessment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		stamp := start
+
+		var (
+			polls uint64
+			count uint64
+		)
+
+		probe := activity{
+			name:    "storage:private",
+			group:   "storage",
+			method:  "PDH PhysicalDisk",
+			minimum: time.Second,
+			labels:  []string{"reads"},
+			snapshot: func() (counterSnapshot, error) {
+				polls++
+
+				if polls != 5 {
+					step := 1000 + polls
+					count += step
+					stamp = stamp.Add(time.Duration(step) * time.Millisecond)
+				}
+
+				return counterSnapshot{values: counters{count}, stamp: stamp, completed: time.Now()}, nil
+			},
+		}
+
+		source := probe.source()
+		series := assess(t.Context(), []Source{source})
+
+		raw := &series[2]
+		accepted := raw.acceptedOnly()
+
+		if len(raw.Values) != int(polls)-2 || len(accepted.Values) < assessmentFloor || raw.Truncated || time.Since(start) > snapshotBudget {
+			t.Fatal(polls, len(raw.Values), len(accepted.Values), time.Since(start))
+		}
+
+		for index, value := range raw.Values {
+			if raw.Intervals[index] != time.Duration(value)*time.Millisecond {
+				t.Fatal("used local spacing for counter interval", value, raw.Intervals[index])
+			}
+		}
+
+		before := time.Now()
+
+		results := new(Registry).Collect(t.Context(), []Source{source})
+		Clear(results)
+
+		if !time.Now().Equal(before) {
+			t.Fatal("generation waited for another provider snapshot")
+		}
+	})
+}
+
 func TestAssessmentGaugeWindows(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var (

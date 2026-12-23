@@ -24,10 +24,12 @@ const (
 	sensorLimit      = 2 * assessmentFloor
 	sensorBudget     = 10 * time.Second
 	sensorExtension  = 6 * time.Second
-	hardwareRounds   = 4
-	hardwareBin      = 2 * time.Millisecond
-	sharedBin        = 250 * time.Millisecond
-	timingRounds     = int(sensorBudget / sharedBin)
+	// One baseline and 32 one-second PDH intervals, with scheduling slack.
+	snapshotBudget = (assessmentFloor + 4) * time.Second
+	hardwareRounds = 4
+	hardwareBin    = 2 * time.Millisecond
+	sharedBin      = 250 * time.Millisecond
+	timingRounds   = int(sensorBudget / sharedBin)
 	// Leave room for read latency and timer jitter in each 2.5 s acquisition.
 	hardwareSpacing = 38 * hardwareBin
 	activitySpacing = 100 * time.Millisecond
@@ -530,12 +532,13 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 	captures := make([]capture, len(sources))
 
 	var (
-		start    time.Time
-		origin   time.Time
-		sensors  []int
-		bursts   []int
-		hardware []int
-		timing   []int
+		start     time.Time
+		origin    time.Time
+		sensors   []int
+		bursts    []int
+		snapshots []int
+		hardware  []int
+		timing    []int
 	)
 
 	results := make([]Result, len(sources))
@@ -573,7 +576,12 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 		switch {
 		case source.burst != nil:
-			bursts = append(bursts, index)
+			if source.burst.snapshot != nil {
+				snapshots = append(snapshots, index)
+			} else {
+				bursts = append(bursts, index)
+			}
+
 			attempts = maxPolls * assessmentRounds
 			limit = attempts
 
@@ -658,7 +666,8 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 						start := previous
 						previous = end
 
-						if end.IsZero() {
+						if end.IsZero() || end.Before(origin) {
+							previous = time.Time{}
 							baseline = true
 
 							return
@@ -669,6 +678,10 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 						if !start.IsZero() {
 							interval = end.Sub(start)
 							offer(&tap.lanes[0], elapsed, int64(interval), 0)
+
+							if source.burst.snapshot != nil {
+								interval = result.acquisitionInterval
+							}
 						}
 
 						offer(&tap.lanes[1], elapsed, int64(latency), 0)
@@ -697,6 +710,10 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 						}
 
 						for lane := range source.burst.labels {
+							if source.burst.display && lane%2 == 1 && delta[lane] == 0 {
+								continue
+							}
+
 							offer(&tap.lanes[lane+2], elapsed, int64(delta[lane]), interval)
 						}
 					}
@@ -784,12 +801,12 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 	sensorCtx, stopSensors := context.WithDeadline(ctx, start.Add(sensorBudget+extension))
 	defer stopSensors()
 
-	ctx, cancel := context.WithDeadline(ctx, start.Add(sensorBudget))
+	regularCtx, cancel := context.WithDeadline(ctx, start.Add(sensorBudget))
 	defer cancel()
 
 	var schedules sync.WaitGroup
 
-	run := func(indices []int, rounds int, offset time.Duration) {
+	run := func(ctx context.Context, indices []int, rounds int, offset, budget time.Duration) {
 		if len(indices) == 0 {
 			return
 		}
@@ -801,11 +818,13 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 				polls = append(polls, sources[index])
 			}
 
-			if polls[0].burst != nil {
+			period := budget / time.Duration(rounds)
+
+			if polls[0].burst != nil && polls[0].burst.snapshot != nil {
+				polls = append(polls, Source{Name: "test-wait-snapshots", Kind: Observation, observe: holdSnapshotRound})
+			} else if polls[0].burst != nil {
 				polls = append(polls, Source{Name: "test-wait", Kind: Observation, observe: holdActivityRound})
 			}
-
-			period := sensorBudget / time.Duration(rounds)
 
 			for iteration := range rounds {
 				due := start.Add(time.Duration(iteration)*period + offset)
@@ -827,9 +846,10 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 		})
 	}
 
-	run(hardware, hardwareRounds, 0)
-	run(bursts, assessmentRounds, activitySpacing/2)
-	run(timing, timingRounds, sharedBin/2)
+	run(regularCtx, hardware, hardwareRounds, 0, sensorBudget)
+	run(regularCtx, bursts, assessmentRounds, activitySpacing/2, sensorBudget)
+	run(regularCtx, timing, timingRounds, sharedBin/2, sensorBudget)
+	run(ctx, snapshots, assessmentRounds, activitySpacing/2, snapshotBudget)
 
 	pollSensors(sensorCtx, registry, sensors, sources, results, captures)
 
@@ -883,6 +903,8 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 					if result.Source.burst.gauge {
 						trial.Role = "device value"
+					} else if result.Source.burst.display && bit%2 == 1 {
+						trial.Role = "display period"
 					}
 				}
 			}
@@ -907,6 +929,15 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 func holdActivityRound(ctx context.Context, _ *Result) error {
 	select {
 	case <-time.After(maxPolls * activitySpacing):
+	case <-ctx.Done():
+	}
+
+	return errBackoff
+}
+
+func holdSnapshotRound(ctx context.Context, _ *Result) error {
+	select {
+	case <-time.After(snapshotBudget/assessmentRounds - activitySpacing):
 	case <-ctx.Done():
 	}
 

@@ -78,48 +78,19 @@ func appendDarwinDisks(sources []Source) []Source {
 
 		callLibSystem(releaseObject, driver, 0, 0)
 
-		if identity == 0 || parent == 0 {
+		if identity == 0 {
 			continue
 		}
 
-		if prior, ok := seen[parent]; ok {
-			prior.storage.Aliases++
+		probe := registerDisk(seen, controllers, parent, controller, func() (counters, error) {
+			return blockStatistics(identity)
+		})
 
+		if probe == nil {
 			continue
-		}
-
-		key := "storage:" + strconv.Itoa(len(seen))
-
-		probe := &activity{
-			name:    key,
-			group:   "storage",
-			device:  key,
-			storage: &storageInfo{Incomplete: true},
-			method:  "IOKit block statistics",
-			minimum: 20 * time.Millisecond,
-			labels:  []string{"reads", "writes", "bytes", "service-ns"},
-			read: func() (counters, error) {
-				return blockStatistics(identity)
-			},
-		}
-
-		_, err := probe.read()
-		if err != nil {
-			continue
-		}
-
-		if controller != 0 {
-			if prior, ok := controllers[controller]; ok {
-				prior.storage.Controller = true
-				probe.storage.Controller = true
-				probe.device = prior.device
-			} else {
-				controllers[controller] = probe
-			}
 		}
 
 		sources = append(sources, probe.source())
-		seen[parent] = probe
 
 		if len(seen) == maxActivityDevices {
 			break
@@ -127,6 +98,53 @@ func appendDarwinDisks(sources []Source) []Source {
 	}
 
 	return sources
+}
+
+func registerDisk(seen, controllers map[uint64]*activity, parent, controller uint64, read func() (counters, error)) *activity {
+	if parent == 0 {
+		return nil
+	}
+
+	if prior, ok := seen[parent]; ok {
+		prior.storage.Aliases++
+
+		return nil
+	}
+
+	_, err := read()
+	if err != nil {
+		return nil
+	}
+
+	// Match the physical provider across child processes, even when a
+	// different driver alias is encountered first. Registry IDs stay private.
+	key := "storage:" + strconv.FormatUint(parent, 16)
+
+	probe := &activity{
+		name:    key,
+		group:   "storage",
+		device:  key,
+		storage: &storageInfo{Incomplete: true},
+		method:  "IOKit block statistics",
+		minimum: 20 * time.Millisecond,
+		labels:  []string{"reads", "writes", "bytes", "service-ns"},
+		read:    read,
+	}
+
+	if controller != 0 {
+		probe.device = "controller:" + strconv.FormatUint(controller, 16)
+
+		if prior, ok := controllers[controller]; ok {
+			prior.storage.Controller = true
+			probe.storage.Controller = true
+		} else {
+			controllers[controller] = probe
+		}
+	}
+
+	seen[parent] = probe
+
+	return probe
 }
 
 func physicalProvider(driver uintptr) (uint64, uint64) {

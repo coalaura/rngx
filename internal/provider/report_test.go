@@ -42,6 +42,7 @@ type assessmentReport struct {
 	SensorLimit     int             `json:"sensor_sample_limit"`
 	SensorBudget    time.Duration   `json:"window_ns"`
 	Extension       time.Duration   `json:"sensor_extension_ns"`
+	SnapshotBudget  time.Duration   `json:"snapshot_window_ns,omitempty"`
 	Spacing         time.Duration   `json:"hardware_spacing_ns"`
 	ActivitySpacing time.Duration   `json:"activity_spacing_ns"`
 	TimingRounds    int             `json:"timing_rounds"`
@@ -143,6 +144,7 @@ type comparison struct {
 	SharedTimer    bool          `json:"shared_timer_possible,omitempty"`
 	SharedWorkload bool          `json:"shared_workload_possible,omitempty"`
 	Overlap        bool          `json:"overlapping_counters,omitempty"`
+	DisplayPair    bool          `json:"display_sequence_timestamp,omitempty"`
 	Bin            time.Duration `json:"bin_ns,omitempty"`
 	Count          int           `json:"overlap"`
 	Correlation    *float64      `json:"r"`
@@ -239,6 +241,8 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 		result.Status = "unsupported"
 	case trial.Reasons["timeout"] > 0:
 		result.Status = "timeout"
+	case trial.Reasons["wakeup acquisition budget exhausted"] > 0:
+		result.Status = "wakeup acquisition budget exhausted"
 	case trial.Reasons["read failed"] > 0:
 		result.Status = "read failed"
 	case trial.Reasons["unavailable"]+trial.Reasons["counter stopped or multiplexed"] > 0:
@@ -282,6 +286,8 @@ func (trial *rawSeries) comparisonMethod() string {
 	switch {
 	case trial.activityCounter():
 		return "counter rate (sum of deltas / sum of elapsed seconds per completion bin)"
+	case trial.Role == "display period":
+		return "timestamp ticks per refresh or frame (bin mean)"
 	case trial.Role == "signed gauge delta":
 		return "signed gauge delta (bin mean)"
 	case trial.Role == "device value":
@@ -336,6 +342,7 @@ func (row *dependencies) include(trial, peer *rawSeries, name string, width time
 			SharedTimer:    timerDerived(trial) && timerDerived(peer),
 			SharedWorkload: sharedWorkload(trial, peer),
 			Overlap:        counterOverlap(trial, peer),
+			DisplayPair:    displayPair(trial, peer),
 			Bin:            width,
 			Count:          overlap,
 		}
@@ -374,7 +381,7 @@ func (row *dependencies) include(trial, peer *rawSeries, name string, width time
 
 func timerDerived(trial *rawSeries) bool {
 	switch trial.Role {
-	case "duration", "read latency", "phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns":
+	case "duration", "read latency", "display period", "phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns":
 		return true
 	}
 
@@ -421,7 +428,7 @@ func (trial *rawSeries) acceptedOnly() rawSeries {
 	filtered.Times = make([]time.Duration, 0, count)
 	filtered.Intervals = nil
 
-	if trial.activityCounter() {
+	if len(trial.Intervals) > 0 {
 		filtered.Intervals = make([]time.Duration, count)
 	}
 
@@ -430,7 +437,7 @@ func (trial *rawSeries) acceptedOnly() rawSeries {
 			continue
 		}
 
-		if trial.activityCounter() && index < len(trial.Intervals) {
+		if index < len(trial.Intervals) {
 			filtered.Intervals[len(filtered.Values)] = trial.Intervals[index]
 		}
 
@@ -633,7 +640,7 @@ func publicName(trial *rawSeries, aliases *Aliases) string {
 func coldStart(t *testing.T) [][]rawSeries {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second+assessmentWindows*(sensorBudget+sensorExtension))
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second+assessmentWindows*max(sensorBudget+sensorExtension, snapshotBudget))
 	defer cancel()
 
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRawCollectors$", "-assess", "-assess-child")
@@ -755,6 +762,10 @@ func TestRawCollectors(t *testing.T) {
 			for index := range series {
 				trial := &series[index]
 				if !seen[trial.Base] {
+					if trial.Method == "PDH PhysicalDisk" {
+						report.SnapshotBudget = snapshotBudget
+					}
+
 					report.Collectors = append(report.Collectors, acquisitionOf(trial, restart+1, window+1))
 					seen[trial.Base] = true
 				}

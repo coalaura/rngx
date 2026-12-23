@@ -65,19 +65,20 @@ type Result struct {
 	attempted bool
 	timing    *timingHistory
 	// Optional synchronous diagnostic tap. The record is borrowed.
-	trace           func(int64, []byte)
-	traceAt         time.Time // Acquisition time for observations decoded in batches.
-	tracePoll       func(end time.Time, latency time.Duration, current, delta counters, reset bool)
-	traceAccepted   []*uint8
-	omitted         uint8
-	technique       string // Stable part of Method, excluding calibration parameters.
-	multiplier      int
-	pollInterval    time.Duration
-	maxPollInterval time.Duration
-	clockResolved   int
-	clockMasked     int
-	clockDistinct   int
-	retryDelay      time.Duration
+	trace               func(int64, []byte)
+	traceAt             time.Time // Acquisition time for observations decoded in batches.
+	acquisitionInterval time.Duration
+	tracePoll           func(end time.Time, latency time.Duration, current, delta counters, reset bool)
+	traceAccepted       []*uint8
+	omitted             uint8
+	technique           string // Stable part of Method, excluding calibration parameters.
+	multiplier          int
+	pollInterval        time.Duration
+	maxPollInterval     time.Duration
+	clockResolved       int
+	clockMasked         int
+	clockDistinct       int
+	retryDelay          time.Duration
 }
 
 type response struct {
@@ -108,6 +109,7 @@ var (
 	ErrQuarantined      = errors.New("quarantined")
 	errVariation        = fmt.Errorf("%w: insufficient variation", ErrInactive)
 	errUnresolved       = fmt.Errorf("%w: insufficient clock resolution", ErrInactive)
+	errWakeBudget       = fmt.Errorf("%w: wakeup acquisition budget exhausted", ErrInactive)
 	errSharedClock      = fmt.Errorf("%w: shared rate or within bracket uncertainty", ErrInactive)
 	errClockRate        = fmt.Errorf("%w: insufficient residual variation", errSharedClock)
 	errClockBracket     = fmt.Errorf("%w: bracket uncertainty", errSharedClock)
@@ -504,13 +506,26 @@ func (result *Result) compactChannels() {
 	for lane := range lanes {
 		offset := (prefix + lane) * 8
 
+		// Missing display events must not turn a fixed period into a
+		// varying channel. Require two different observed periods.
+		period := result.Source.burst != nil && result.Source.burst.display && lane%2 == 1
 		first := binary.LittleEndian.Uint64(data[offset:])
-		if result.Samples == 1 && first != 0 {
+
+		if !period && result.Samples == 1 && first != 0 {
 			mask |= 1 << lane
 		}
 
 		for position := offset + stride; position < len(data); position += stride {
-			if binary.LittleEndian.Uint64(data[position:]) != first {
+			current := binary.LittleEndian.Uint64(data[position:])
+			if period && current == 0 {
+				continue
+			}
+
+			if period && first == 0 {
+				first = current
+			}
+
+			if current != first {
 				mask |= 1 << lane
 
 				break

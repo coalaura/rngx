@@ -56,3 +56,52 @@ func TestMachStatisticsLayout(t *testing.T) {
 		t.Fatal("unexpected Mach VM statistics layout")
 	}
 }
+
+func TestRegistryDiskRestarts(t *testing.T) {
+	var aliases Aliases
+
+	discover := func(parents ...uint64) []rawSeries {
+		seen := make(map[uint64]*activity, len(parents))
+		controllers := make(map[uint64]*activity, len(parents))
+		series := make([]rawSeries, 0, len(parents))
+
+		for _, parent := range parents {
+			probe := registerDisk(seen, controllers, parent, 0xabcdef1234, func() (counters, error) {
+				return counters{}, nil
+			})
+
+			if probe == nil {
+				continue
+			}
+
+			var tap capture
+
+			trial := tap.series(probe.name+"/reads", &Result{Source: probe.source()})
+			trial.Alias = publicName(&trial, &aliases)
+
+			series = append(series, trial)
+		}
+
+		return series
+	}
+
+	first := discover(0x100000001, 0x200000001, 0x100000001)
+	reversed := discover(0x200000001, 0x100000001)
+	partial := discover(0, 0x200000001, 0x300000001)
+
+	if len(first) != 2 || len(reversed) != 2 || len(partial) != 2 || first[0].Storage.Aliases != 1 {
+		t.Fatal("incorrect physical provider deduplication")
+	}
+
+	if !first[0].Storage.Controller || !first[1].Storage.Controller || first[0].Device != first[1].Device || first[0].Device != reversed[0].Device {
+		t.Fatal("lost shared controller")
+	}
+
+	if first[0].Name == first[1].Name || first[0].Name != reversed[1].Name || first[1].Name != partial[0].Name || first[0].Name == partial[1].Name {
+		t.Fatal("restart keys depend on enumeration order")
+	}
+
+	if reversed[1].Alias != "storage.001.reads" || partial[0].Alias != "storage.002.reads" || partial[1].Alias != "storage.003.reads" {
+		t.Fatal("unstable or unsanitized report aliases")
+	}
+}

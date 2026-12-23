@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -96,19 +97,43 @@ func TestPhysicalDiskInstances(t *testing.T) {
 		t.Fatal(number, ok)
 	}
 
-	var query diskQuery
+	query := diskQuery{last: time.Now(), completed: measurementNow()}
+	stamp := windows.NsecToFiletime(1700000000123456700)
 
 	for lane := range 4 {
-		query.record(number, lane, uint64(lane+10))
+		query.record(number, lane, uint64(lane+10), stamp)
+		query.record(number+1, lane, uint64(lane+20), stamp)
 	}
 
 	if query.samples[0].lanes != 15 || query.samples[0].values != (counters{10, 11, 12, 13}) {
 		t.Fatal(query.samples[0])
 	}
 
-	query.record(number, 1, 3)
+	first, err := query.read(number)
+	if err != nil || first.stamp.UnixNano() != stamp.Nanoseconds() {
+		t.Fatal(first, err)
+	}
+
+	_, err = query.read(number)
+	if !errors.Is(err, errBackoff) {
+		t.Fatal("reused a cached snapshot", err)
+	}
+
+	second, err := query.read(number + 1)
+	if err != nil || first.completed != second.completed || first.stamp != second.stamp || second.values[0] != 20 {
+		t.Fatal(second, err)
+	}
+
+	query.record(number, 1, 3, stamp)
 
 	if query.samples[0].lanes == 15 {
 		t.Fatal("ambiguous disk mapping accepted")
+	}
+
+	query.record(number+2, 0, 3, stamp)
+	query.record(number+2, 1, 4, windows.Filetime{})
+
+	if query.samples[2].lanes != 255 {
+		t.Fatal("combined counters from different snapshots")
 	}
 }

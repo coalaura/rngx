@@ -32,6 +32,7 @@ type relationship struct {
 	SharedTimer    bool          `json:"shared_timer_possible,omitempty"`
 	SharedWorkload bool          `json:"shared_workload_possible,omitempty"`
 	Overlap        bool          `json:"overlapping_counters,omitempty"`
+	DisplayPair    bool          `json:"display_sequence_timestamp,omitempty"`
 	SharedDevice   int           `json:"shared_device_windows,omitempty"`
 	SharedBacking  int           `json:"shared_block_stack_windows,omitempty"`
 	Seen           int           `json:"observed_windows"`
@@ -232,6 +233,7 @@ func (report *assessmentReport) compareWindow(pairs map[pairKey]*relationship, r
 					SharedTimer:    timerDerived(first) && timerDerived(second),
 					SharedWorkload: sharedWorkload(first, second),
 					Overlap:        counterOverlap(first, second),
+					DisplayPair:    displayPair(first, second),
 					Raw:            pooled{LeftMethod: first.comparisonMethod(), RightMethod: second.comparisonMethod()},
 					Accepted:       pooled{LeftMethod: accepted[left].comparisonMethod(), RightMethod: accepted[right].comparisonMethod()},
 				}
@@ -257,12 +259,35 @@ func (report *assessmentReport) compareWindow(pairs map[pairKey]*relationship, r
 	}
 }
 
+func displayPair(left, right *rawSeries) bool {
+	if left.Base != right.Base || !strings.HasPrefix(left.Base, "display:") {
+		return false
+	}
+
+	if strings.HasSuffix(right.Name, "/refreshes") || strings.HasSuffix(right.Name, "/frames") {
+		left, right = right, left
+	}
+
+	switch strings.TrimPrefix(left.Name, left.Base) {
+	case "/refreshes":
+		return strings.HasSuffix(right.Name, "/vblank-ns") || strings.HasSuffix(right.Name, "/vblank-qpc")
+	case "/frames":
+		return strings.HasSuffix(right.Name, "/compose-qpc")
+	}
+
+	return false
+}
+
 func comparablePair(left, right *rawSeries) bool {
 	if left.Role == "poll spacing" || right.Role == "poll spacing" {
 		return false
 	}
 
 	if left.Base != "" && left.Base == right.Base {
+		if strings.HasPrefix(left.Base, "display:") {
+			return left.Name != right.Name && left.Role != "read latency" && right.Role != "read latency"
+		}
+
 		if left.Group == "pressure" && left.activityCounter() && right.activityCounter() {
 			return left.Name != right.Name
 		}

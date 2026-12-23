@@ -10,7 +10,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const diskCadence = 250 * time.Millisecond
+const (
+	diskCadence   = time.Second
+	filetimeEpoch = 116444736000000000 // 100 ns ticks between 1601 and 1970.
+)
 
 type rawDiskItem struct {
 	name   *uint16
@@ -22,17 +25,20 @@ type rawDiskItem struct {
 }
 
 type diskSample struct {
-	number uint32
-	lanes  uint8
-	values counters
+	number   uint32
+	lanes    uint8
+	stamp    windows.Filetime
+	consumed bool
+	values   counters
 }
 
 type diskQuery struct {
-	mu      sync.Mutex
-	last    time.Time
-	samples [maxActivityDevices]diskSample
-	buffer  [8192]uint64
-	err     error
+	mu        sync.Mutex
+	last      time.Time
+	completed time.Time
+	samples   [maxActivityDevices]diskSample
+	buffer    [8192]uint64
+	err       error
 }
 
 var (
@@ -45,29 +51,46 @@ var (
 	diskCounters = [...]string{`Disk Reads/sec`, `Disk Writes/sec`, `Disk Bytes/sec`, `% Disk Time`}
 )
 
-func (query *diskQuery) read(number uint32) (counters, error) {
+func (query *diskQuery) read(number uint32) (counterSnapshot, error) {
 	if !query.mu.TryLock() {
-		return counters{}, errBusy
+		return counterSnapshot{}, errBusy
 	}
 
 	defer query.mu.Unlock()
 
 	if time.Since(query.last) >= diskCadence {
 		query.err = query.collect()
+		query.completed = measurementNow()
 		query.last = time.Now()
 	}
 
 	if query.err != nil {
-		return counters{}, query.err
+		return counterSnapshot{}, query.err
 	}
 
-	for _, sample := range query.samples {
+	for index := range query.samples {
+		sample := &query.samples[index]
 		if sample.number == number && sample.lanes == 15 {
-			return sample.values, nil
+			if sample.consumed {
+				return counterSnapshot{}, errBackoff
+			}
+
+			sample.consumed = true
+
+			snapshot := counterSnapshot{values: sample.values, completed: query.completed}
+
+			// Reject missing and out-of-range FILETIMEs before converting
+			// the 100 ns units to nanoseconds.
+			ticks := uint64(sample.stamp.HighDateTime)<<32 | uint64(sample.stamp.LowDateTime)
+			if ticks > filetimeEpoch && ticks-filetimeEpoch <= (1<<63-1)/100 {
+				snapshot.stamp = time.Unix(0, sample.stamp.Nanoseconds())
+			}
+
+			return snapshot, nil
 		}
 	}
 
-	return counters{}, ErrUnavailable
+	return counterSnapshot{}, ErrUnavailable
 }
 
 // Use the raw cumulative numerators, never PDH's interpolated rates.
@@ -134,7 +157,7 @@ func (query *diskQuery) collect() error {
 
 			number, ok := diskNumber(name)
 			if ok {
-				query.record(number, lane, uint64(item.first))
+				query.record(number, lane, uint64(item.first), item.stamp)
 			}
 		}
 	}
@@ -142,17 +165,18 @@ func (query *diskQuery) collect() error {
 	return nil
 }
 
-func (query *diskQuery) record(number uint32, lane int, value uint64) {
+func (query *diskQuery) record(number uint32, lane int, value uint64, stamp windows.Filetime) {
 	for index := range query.samples {
 		sample := &query.samples[index]
 		if sample.lanes == 0 && lane == 0 {
 			sample.number = number
+			sample.stamp = stamp
 		} else if sample.lanes == 0 || sample.number != number {
 			continue
 		}
 
-		if sample.lanes&(1<<lane) != 0 {
-			sample.lanes = 255 // ambiguous device mapping
+		if sample.lanes&(1<<lane) != 0 || sample.stamp != stamp {
+			sample.lanes = 255 // ambiguous device mapping or mixed snapshots
 
 			return
 		}
@@ -176,6 +200,7 @@ func appendWindowsDisks(sources []Source) []Source {
 		return sources
 	}
 
+	query.completed = measurementNow()
 	query.last = time.Now()
 
 	for _, sample := range query.samples {
@@ -193,7 +218,7 @@ func appendWindowsDisks(sources []Source) []Source {
 			method:  "PDH PhysicalDisk",
 			minimum: diskCadence,
 			labels:  []string{"reads", "writes", "bytes", "service-100ns"},
-			read: func() (counters, error) {
+			snapshot: func() (counterSnapshot, error) {
 				return query.read(number)
 			},
 		}

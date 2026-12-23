@@ -41,6 +41,8 @@ func Rejection(err error) string {
 		return "shared rate or within bracket uncertainty"
 	case errors.Is(err, errUnresolved):
 		return "insufficient clock resolution"
+	case errors.Is(err, errWakeBudget):
+		return "wakeup acquisition budget exhausted"
 	case errors.Is(err, errUnchanged):
 		return "unchanged sensor"
 	case errors.Is(err, ErrInactive):

@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	wakeBudget    = 16 * time.Millisecond
+	wakeLimit     = 64 * time.Millisecond
 	spinLimit     = 65536
 	transferBatch = 4
 )
@@ -160,14 +160,35 @@ func timerWakeup(ctx context.Context, result *Result) error {
 
 	result.Method = timerName + ", wakeup error change"
 
-	start := measurementNow()
-	previous := start
-	resolution := time.Duration(1<<63 - 1)
+	resolution, err := wakeResolution(measurementNow)
+	if err != nil {
+		return err
+	}
 
-	for range 32 {
-		now := measurementNow()
+	timer := time.NewTimer(wakeLimit)
+	defer timer.Stop()
+
+	return acquireWakeups(ctx, result, resolution, measurementNow, func(delay time.Duration) error {
+		timer.Reset(delay)
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	})
+}
+
+func wakeResolution(clock func() time.Time) (time.Duration, error) {
+	previous := clock()
+	resolution := wakeLimit
+
+	// A coarse clock may not tick at all during the first few reads.
+	for index := range 4096 {
+		now := clock()
 		if now.Before(previous) {
-			return errTimer
+			return 0, errTimer
 		}
 
 		if now.After(previous) {
@@ -175,35 +196,60 @@ func timerWakeup(ctx context.Context, result *Result) error {
 		}
 
 		previous = now
+
+		if index >= 31 && resolution < wakeLimit {
+			break
+		}
 	}
 
-	if resolution > time.Microsecond {
-		return errUnresolved
+	if 8*resolution > wakeLimit/(threadSamples+1) {
+		return 0, errUnresolved
 	}
 
+	return resolution, nil
+}
+
+func acquireWakeups(ctx context.Context, result *Result, resolution time.Duration, clock func() time.Time, wait func(time.Duration) error) error {
 	// Re-arm from the actual wakeup. A ticker can deliver old deadlines
 	// after coalescing, manufacturing a sequence of catch-up samples.
 	delay := max(4*time.Microsecond, 8*resolution)
 
-	timer := time.NewTimer(wakeBudget)
-	defer timer.Stop()
+	// Allow two observed wake intervals per sample, including the anchor.
+	// Keep the delay fixed: calibration must not generate a jitter pattern.
+	start := time.Now()
+	budget := min(wakeLimit, max(8*time.Millisecond, 2*(threadSamples+1)*delay))
 
 	wake := func() (time.Duration, error) {
-		due := measurementNow().Add(delay)
-		timer.Reset(delay)
+		if time.Since(start)+delay > budget {
+			return 0, errWakeBudget
+		}
 
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-timer.C:
+		due := clock().Add(delay)
+
+		err := wait(delay)
+		if err != nil {
+			return 0, err
 		}
 
 		// The channel timestamp describes the scheduled event, not when
 		// the goroutine actually ran.
-		now := measurementNow()
-		if now.Before(due) || now.Sub(start) > wakeBudget {
+		now := clock()
+
+		err = ctx.Err()
+		if err != nil {
+			return 0, err
+		}
+
+		if time.Since(start) > budget {
+			return 0, errWakeBudget
+		}
+
+		if now.Before(due) {
 			return 0, errUnresolved
 		}
+
+		elapsed := delay + min(now.Sub(due), wakeLimit)
+		budget = min(wakeLimit, max(budget, 2*(threadSamples+1)*elapsed))
 
 		result.traceAt = now
 
