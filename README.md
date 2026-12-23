@@ -1,4 +1,8 @@
-# rngx
+<picture>
+	<source media="(prefers-color-scheme: dark)" srcset=".github/banner.svg">
+	<source media="(prefers-color-scheme: light)" srcset=".github/banner-light.svg">
+	<img alt="rngx, a local random byte generator, spelled out in static" src=".github/banner-light.svg">
+</picture>
 
 `rngx` is a local random byte generator built to draw real, physical randomness directly from your own hardware, applying strict provenance, staging and health checks rather than blindly trusting any single source.
 

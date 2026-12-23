@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="244" viewBox="0 0 1200 244" role="img" aria-labelledby="title">
+	<title id="title">rngx formed from grains of static</title>
+	<defs>
+		<linearGradient id="ink" x1="0" y1="0" x2="1" y2="0.16">
+			<stop stop-color="#8d9afa"/>
+			<stop offset="0.23" stop-color="#75b4fa"/>
+			<stop offset="0.48" stop-color="#70ddec"/>
+			<stop offset="0.67" stop-color="#94f3d2"/>
+			<stop offset="1" stop-color="#70ddec"/>
+		</linearGradient>
+
+		<filter id="grain" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB" x="0" y="0" width="1200" height="244">
+			<!-- Scatter scan lines away from the letterforms, keeping a readable core. -->
+			<feTurbulence baseFrequency="0.003 0.28" type="fractalNoise" seed="8" result="lines"/>
+			<feColorMatrix values="1 0 0 0 0  0 0.04 0 0 0.48  0 0 0 0 0  0 0 0 0 1" result="offsets"/>
+			<feDisplacementMap in="SourceAlpha" in2="offsets" scale="235" xChannelSelector="R" yChannelSelector="G" result="scatter"/>
+			<feGaussianBlur in="SourceAlpha" stdDeviation="1.8"/>
+			<feComposite in2="scatter" operator="arithmetic" k2="0.69" k3="0.31" result="density"/>
+
+			<!-- Raise the grain threshold near the perimeter so flecks end inside the canvas. -->
+			<feFlood x="9" y="9" width="1182" height="226"/>
+			<feGaussianBlur x="0" y="0" width="1200" height="244" stdDeviation="5" result="interior"/>
+			<feTurbulence baseFrequency="0.32" type="fractalNoise" seed="32" numOctaves="2"/>
+			<feComposite in2="lines" operator="arithmetic" k2="0.72" k3="0.28"/>
+			<feComposite in2="interior" operator="arithmetic" k2="1" k3="0.45" k4="-0.45"/>
+			<feComposite in2="density" operator="arithmetic" k2="10" k3="3.4" k4="-5.92"/>
+			<feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 1 0"/>
+		</filter>
+		<mask id="static">
+			<g filter="url(#grain)">
+				<g transform="translate(0 -10)" fill-rule="evenodd">
+					<path d="M362 170V50H396V71Q408 48 437 48H445V83H432Q398 83 398 118V170Z"/>
+					<path d="M458 170V50H493V66Q506 47 531 47C557 47 572 64 572 93V170H536V101Q536 79 517 79Q494 79 494 106V170Z"/>
+					<path d="M671 50H706V162Q706 218 648 218H601V188H647Q670 188 670 165V151Q659 166 635 166C605 166 584 143 584 107S605 47 635 47Q659 47 671 64ZM646 78C630 78 620 89 620 107S630 136 646 136C662 136 671 124 671 107S662 78 646 78Z"/>
+					<path d="M715 50H758L779 84 800 50H841L801 108 843 170H800L778 133 755 170H713L755 109Z"/>
+				</g>
+			</g>
+		</mask>
+	</defs>
+
+	<rect width="1200" height="244" fill="url(#ink)" mask="url(#static)"/>
+</svg>
