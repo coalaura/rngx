@@ -65,6 +65,7 @@ type acquisition struct {
 	Idle      int            `json:"burst_idle_polls,omitempty"`
 	Latency   time.Duration  `json:"collection_ns"`
 	Setup     time.Duration  `json:"setup_ns,omitempty"`
+	SetupErr  string         `json:"setup_error,omitempty"`
 	ReadTime  time.Duration  `json:"hardware_read_ns,omitempty"`
 	Method    string         `json:"method,omitempty"`
 }
@@ -152,24 +153,27 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 		Idle:      trial.Idle,
 		Latency:   trial.Latency,
 		Setup:     trial.Setup,
+		SetupErr:  trial.SetupErr,
 		ReadTime:  trial.ReadTime,
 	}
 
 	switch trial.Method {
-	case "PTP precise", "PTP extended", "PTP bracketed":
+	case "PTP precise", "PTP extended", "PTP bracketed", "mixed":
 		result.Method = trial.Method
 	}
 
-	switch trial.Base {
-	case "perf:instructions", "perf:branches", "perf:branch-misses", "perf:cache-references":
+	switch {
+	case timedPerformance(trial.Base):
 		result.Method = "user thread timed dependent loads"
-	case "perf:cache-misses":
+	case trial.Base == "perf:cache-misses":
 		result.Method = "user thread pointer walk"
-	case "clock-comparison":
+	case trial.Base == "clock-comparison":
 		result.Method = "process accounting vs monotonic time"
 	}
 
 	switch {
+	case trial.SetupErr != "":
+		result.Status = "setup failed"
 	case trial.Reasons["quarantined"] > 0:
 		result.Status = "quarantined"
 	case result.Accepted > 0:
@@ -306,7 +310,7 @@ func timerDerived(trial *rawSeries) bool {
 		return true
 	}
 
-	return trial.Base == "perf:instructions" || trial.Base == "perf:branches"
+	return timedPerformance(trial.Base)
 }
 
 func describe(trial *rawSeries, prior []int64) summary {
@@ -505,7 +509,7 @@ func captureChild(t *testing.T) {
 	windows := make([][]rawSeries, assessmentWindows)
 
 	for index := range windows {
-		windows[index] = captureWindow(t.Context(), &registry, sources, sensorExtension, measurementNow)
+		windows[index] = captureWindow(t.Context(), &registry, sources, collectionTimeout, sensorExtension, measurementNow)
 	}
 
 	err = gob.NewEncoder(os.Stdout).Encode(windows)
@@ -699,6 +703,84 @@ func TestCounterDependencies(t *testing.T) {
 
 	if limited.Comparable != 0 || limited.Coverage["activity"].Reasons["insufficient overlap"] != 1 {
 		t.Fatal("missing interval must not satisfy the overlap floor", limited)
+	}
+}
+
+func TestPerformanceTimerMetadata(t *testing.T) {
+	peer := rawSeries{Base: "execution-jitter", Schedule: "timing", Role: "duration"}
+
+	for index := range assessmentFloor {
+		peer.Times = append(peer.Times, time.Duration(index)*time.Millisecond)
+		peer.Values = append(peer.Values, int64(index))
+	}
+
+	methods := map[string]string{
+		"perf:instructions":     "user thread timed dependent loads",
+		"perf:branches":         "user thread timed dependent loads",
+		"perf:branch-misses":    "user thread timed dependent loads",
+		"perf:cache-references": "user thread timed dependent loads",
+		"perf:cache-misses":     "user thread pointer walk",
+		"perf:cycles":           "",
+	}
+
+	for base, method := range methods {
+		trial := rawSeries{Base: base, Schedule: "timing", Role: "counter delta", Times: peer.Times, Values: peer.Values}
+
+		report := acquisitionOf(&trial, 1, 1)
+		if report.Method != method {
+			t.Errorf("%s: method %q, want %q", base, report.Method, method)
+		}
+
+		var row summary
+
+		row.compare(&trial, &peer, peer.Base)
+
+		timed := method == "user thread timed dependent loads"
+		if row.Strongest == nil || row.Strongest.SharedTimer != timed {
+			t.Errorf("%s: expected shared timer %t, got %+v", base, timed, row.Strongest)
+		}
+	}
+}
+
+func TestAssessmentMethods(t *testing.T) {
+	var tap capture
+
+	deferred := Result{Err: errCooling}
+	observed := Result{attempted: true, Method: "PTP precise"}
+
+	tap.record(&observed)
+	tap.record(&observed)
+	tap.record(&Result{attempted: true, Err: ErrUnavailable})
+	tap.record(&deferred)
+
+	trial := tap.series("clock", &deferred)
+	report := acquisitionOf(&trial, 1, 1)
+
+	if report.Method != "PTP precise" || report.Deferred != 1 || report.Accepted != 2 {
+		t.Fatal(report)
+	}
+
+	tap.record(&Result{attempted: true, Method: "PTP extended"})
+	tap.record(&observed)
+	tap.record(&deferred)
+
+	trial = tap.series("clock", &deferred)
+	report = acquisitionOf(&trial, 1, 1)
+
+	if report.Method != "mixed" || report.Deferred != 2 || report.Accepted != 4 {
+		t.Fatal(report)
+	}
+
+	var private capture
+
+	private.record(&Result{attempted: true, Method: "PTP bracketed /dev/private"})
+	private.record(&deferred)
+
+	trial = private.series("clock", &deferred)
+	report = acquisitionOf(&trial, 1, 1)
+
+	if report.Method != "" {
+		t.Fatal("exposed private acquisition method")
 	}
 }
 

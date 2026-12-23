@@ -139,10 +139,23 @@ func (set *workingSet) prepare(ctx context.Context) (time.Duration, error) {
 		}
 
 		runtime.KeepAlive(cursor)
-		set.links = links
+
+		err = ctx.Err()
+		if err == nil {
+			set.links = links
+		}
 	}
 
 	return time.Since(start), err
+}
+
+func timedPerformance(name string) bool {
+	switch name {
+	case "perf:instructions", "perf:branches", "perf:branch-misses", "perf:cache-references":
+		return true
+	}
+
+	return false
 }
 
 func memorySource(name string, size, line int) Source {

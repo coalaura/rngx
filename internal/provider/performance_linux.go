@@ -38,9 +38,11 @@ func openEvent(config uint64) (int, error) {
 
 func appendPerformance(sources []Source) []Source {
 	for config, name := range performanceEvents {
+		base := "perf:" + name
+
 		fd, err := openEvent(uint64(config))
 		if unsupported(err) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
-			sources = append(sources, Source{Name: "perf:" + name, Group: "cpu-timing", Kind: Observation, disabled: errors.ErrUnsupported, observe: unsupportedObservation})
+			sources = append(sources, Source{Name: base, Group: "cpu-timing", Kind: Observation, disabled: errors.ErrUnsupported, observe: unsupportedObservation})
 
 			continue
 		}
@@ -51,10 +53,10 @@ func appendPerformance(sources []Source) []Source {
 
 		var probe performanceProbe
 
-		switch config {
-		case unix.PERF_COUNT_HW_CACHE_MISSES:
+		switch {
+		case config == unix.PERF_COUNT_HW_CACHE_MISSES:
 			probe.set = &workingSet{size: 8 << 20, line: 64}
-		case unix.PERF_COUNT_HW_INSTRUCTIONS, unix.PERF_COUNT_HW_BRANCH_INSTRUCTIONS, unix.PERF_COUNT_HW_BRANCH_MISSES, unix.PERF_COUNT_HW_CACHE_REFERENCES:
+		case timedPerformance(base):
 			probe.set = &workingSet{size: 1 << 20, line: 64}
 		}
 
@@ -102,12 +104,8 @@ func appendPerformance(sources []Source) []Source {
 			})
 		}
 
-		source := Source{Name: "perf:" + name, Group: "cpu-timing", Kind: Observation, observe: observe}
-
-		if err == nil {
-			source.working = probe.set
-		}
-
+		// A transient discovery error can clear before the first measured read.
+		source := Source{Name: base, Group: "cpu-timing", Kind: Observation, observe: observe, working: probe.set}
 		sources = append(sources, source)
 	}
 

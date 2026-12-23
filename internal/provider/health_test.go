@@ -703,6 +703,22 @@ func TestObservationRecovery(t *testing.T) {
 	}
 }
 
+func TestClockRejections(t *testing.T) {
+	reasons := map[error]string{
+		errUnresolved:  "insufficient clock resolution",
+		errSharedClock: "shared rate or within bracket uncertainty",
+	}
+
+	for cause, want := range reasons {
+		err := fmt.Errorf("private device: %w", cause)
+		got := Rejection(err)
+
+		if !errors.Is(err, ErrInactive) || got != want {
+			t.Errorf("%v: got %q, want inactive with reason %q", cause, got, want)
+		}
+	}
+}
+
 func TestCounterResolution(t *testing.T) {
 	var (
 		ticks  uint64

@@ -96,6 +96,8 @@ var (
 	ErrInactive     = errors.New("insufficient activity")
 	ErrQuarantined  = errors.New("quarantined")
 	errVariation    = fmt.Errorf("%w: insufficient variation", ErrInactive)
+	errUnresolved   = fmt.Errorf("%w: insufficient clock resolution", ErrInactive)
+	errSharedClock  = fmt.Errorf("%w: shared rate or within bracket uncertainty", ErrInactive)
 	errBaseline     = fmt.Errorf("%w: baseline", ErrInactive)
 	errBackoff      = fmt.Errorf("%w: poll deferred", ErrInactive)
 	errCooling      = fmt.Errorf("%w: deferred", ErrUnavailable)

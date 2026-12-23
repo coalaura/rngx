@@ -57,6 +57,7 @@ type rawSeries struct {
 	Reasons    map[string]int
 	Latency    time.Duration
 	Setup      time.Duration
+	SetupErr   string
 	ReadTime   time.Duration
 	Expected   int
 	Group      string
@@ -75,12 +76,14 @@ type reading struct {
 
 type capture struct {
 	planned    int
+	method     string
 	attempts   int
 	deferred   int
 	rejected   int
 	reasons    map[string]int
 	latency    time.Duration
 	setup      time.Duration
+	setupErr   string
 	readTime   atomic.Int64
 	unresolved atomic.Bool
 	baselines  atomic.Int32
@@ -103,6 +106,14 @@ type pairedStats struct {
 func (tap *capture) record(result *Result) {
 	if result.attempted {
 		tap.attempts++
+
+		if result.Method != "" {
+			if tap.method == "" {
+				tap.method = result.Method
+			} else if tap.method != result.Method {
+				tap.method = "mixed"
+			}
+		}
 	} else {
 		tap.deferred++
 	}
@@ -369,10 +380,10 @@ func assess(ctx context.Context, sources []Source) []rawSeries {
 
 func assessWindow(ctx context.Context, registry *Registry, original []Source) []rawSeries {
 	// Simulated windows must follow synctest's clock, including on Windows.
-	return captureWindow(ctx, registry, original, 0, time.Now)
+	return captureWindow(ctx, registry, original, collectionTimeout, 0, time.Now)
 }
 
-func captureWindow(ctx context.Context, registry *Registry, original []Source, extension time.Duration, now func() time.Time) []rawSeries {
+func captureWindow(ctx context.Context, registry *Registry, original []Source, setupBudget, extension time.Duration, now func() time.Time) []rawSeries {
 	aliases := NewAliases(original)
 	sources := append([]Source(nil), original...)
 	captures := make([]capture, len(sources))
@@ -388,8 +399,33 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, e
 
 	results := make([]Result, len(sources))
 
+	// Keep cold starts outside all measured schedules. A failed set stays
+	// out of the registry until the next window can retry preparation.
+	setup, stopSetup := context.WithTimeout(ctx, setupBudget)
+
+	for index := range sources {
+		set := sources[index].working
+		if set == nil {
+			continue
+		}
+
+		duration, err := set.prepare(setup)
+		captures[index].setup = duration
+
+		if err != nil {
+			captures[index].setupErr = Rejection(err)
+			results[index].Err = err
+		}
+	}
+
+	stopSetup()
+
 	for index, source := range sources {
 		results[index].Source = source
+		if results[index].Err != nil {
+			continue
+		}
+
 		results[index].Err = ErrUnavailable
 		limit := jitterSamples * timingRounds
 
@@ -548,19 +584,6 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, e
 		}
 	}
 
-	// Fault in the shared working sets before opening any activity baseline.
-	// No samples or health histories are consumed by this cold-start phase.
-	setup, stopSetup := context.WithTimeout(ctx, collectionTimeout)
-
-	for index := range sources {
-		set := sources[index].working
-		if set != nil {
-			captures[index].setup, _ = set.prepare(setup)
-		}
-	}
-
-	stopSetup()
-
 	// Each loop owns disjoint result and capture slots. All acquisitions still
 	// go through the same bounded registry, including late or blocked reads.
 	start = time.Now()
@@ -635,6 +658,7 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, e
 
 		for lane, label := range result.Source.lanes {
 			trial := tap.lanes[lane].series(name+"/"+label, result)
+			trial.Method = tap.method
 			trial.Role = label
 
 			if tap.rejected > 0 || tap.deferred > 0 || tap.attempts < trial.Expected {
@@ -761,6 +785,57 @@ func pollSensors(ctx context.Context, registry *Registry, sensors []int, sources
 			}
 		}
 	}
+}
+
+func TestAssessmentSetupRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			registry Registry
+			calls    int
+		)
+
+		set := &workingSet{size: 64 << 10, line: 64}
+		cold := Source{Name: "l1-target", Kind: Observation, working: set}
+
+		cold.observe = func(_ context.Context, result *Result) error {
+			calls++
+
+			if set.links == nil {
+				t.Error("entered measured read before preparation")
+			}
+
+			result.sample(int64(calls))
+
+			return nil
+		}
+
+		peer := Source{Name: "execution-jitter", Kind: Observation}
+
+		peer.observe = func(_ context.Context, result *Result) error {
+			result.sample(time.Now().UnixNano())
+
+			return nil
+		}
+
+		sources := []Source{cold, peer}
+		first := captureWindow(t.Context(), &registry, sources, 0, 0, time.Now)
+		report := acquisitionOf(&first[0], 1, 1)
+
+		if report.Status != "setup failed" || report.SetupErr != "timeout" || report.Scheduled != 0 || len(report.Reasons) != 0 || report.Latency != 0 {
+			t.Fatal(report)
+		}
+
+		if calls != 0 || set.links != nil || len(first[0].Values) != 0 || first[0].Assurance != Rejected || first[1].Attempts != timingRounds {
+			t.Fatal("setup failure was not isolated")
+		}
+
+		second := assessWindow(t.Context(), &registry, sources)
+		report = acquisitionOf(&second[0], 1, 2)
+
+		if report.SetupErr != "" || report.Accepted != timingRounds || calls != timingRounds || len(second[0].Values) != timingRounds {
+			t.Fatal("failed to recover", report)
+		}
+	})
 }
 
 func TestCrossFamilyAssessment(t *testing.T) {
@@ -925,6 +1000,7 @@ func (tap *capture) statistics(trial *rawSeries) {
 	trial.Details = tap.details
 	trial.Latency = tap.latency
 	trial.Setup = tap.setup
+	trial.SetupErr = tap.setupErr
 	trial.Baselines = int(tap.baselines.Load())
 	trial.Idle = int(tap.idle.Load())
 	trial.ReadTime = time.Duration(tap.readTime.Load())
@@ -932,8 +1008,10 @@ func (tap *capture) statistics(trial *rawSeries) {
 }
 
 func (tap *capture) series(name string, result *Result) rawSeries {
-	trial := rawSeries{Name: name, Method: result.Method, Planned: tap.planned, Truncated: tap.truncated.Load()}
+	trial := rawSeries{Name: name, Method: tap.method, Planned: tap.planned, Truncated: tap.truncated.Load()}
+
 	tap.statistics(&trial)
+
 	trial.Group = result.Source.Group
 	trial.Device = result.Source.pollKey
 	trial.Base = result.Source.Name

@@ -4,7 +4,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"runtime"
 	"time"
@@ -17,11 +16,6 @@ type clockPoint struct {
 }
 
 var clockLanes = []string{"phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns"}
-
-var (
-	errUnresolved  = fmt.Errorf("%w: insufficient clock resolution", ErrInactive)
-	errSharedClock = fmt.Errorf("%w: shared rate or within bracket uncertainty", ErrInactive)
-)
 
 // CPU accounting advances only while scheduled, potentially on several
 // CPUs. This is a separate time domain, not an independent oscillator.
