@@ -60,6 +60,10 @@ func getRandom(ctx context.Context, device io.ReadWriter, batch *Batch) error {
 			continue
 		}
 
+		if status == 0x143 { // TPM_RC_COMMAND_CODE
+			return errors.ErrUnsupported
+		}
+
 		if status != 0 {
 			return fmt.Errorf("TPM2_GetRandom returned 0x%x", status)
 		}

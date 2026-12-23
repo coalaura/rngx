@@ -8,6 +8,8 @@ import (
 	"math/bits"
 	"runtime"
 	"strconv"
+	"sync"
+	"time"
 )
 
 const (
@@ -32,6 +34,12 @@ type cacheSizes struct {
 	line   int
 }
 
+type workingSet struct {
+	mu         sync.Mutex
+	size, line int
+	links      []uint32
+}
+
 var errTimer = errors.New("unsuitable or deterministic timer")
 
 func appendTiming(sources []Source) []Source {
@@ -44,10 +52,10 @@ func appendTiming(sources []Source) []Source {
 
 	sources = append(sources,
 		Source{Name: "execution-jitter", Group: "cpu-timing", Kind: Observation, observe: jitter},
-		Source{Name: "l1-target", Group: "cpu-timing", Kind: Observation, observe: memoryTiming(first, sizes.line)},
-		Source{Name: "l2-target", Group: "cpu-timing", Kind: Observation, observe: memoryTiming(second, sizes.line)},
-		Source{Name: "llc-target", Group: "cpu-timing", Kind: Observation, observe: memoryTiming(last, sizes.line)},
-		Source{Name: "large-working-set", Group: "cpu-timing", Kind: Observation, observe: memoryTiming(large, sizes.line)},
+		memorySource("l1-target", first, sizes.line),
+		memorySource("l2-target", second, sizes.line),
+		memorySource("llc-target", last, sizes.line),
+		memorySource("large-working-set", large, sizes.line),
 	)
 
 	return appendScheduler(sources)
@@ -112,20 +120,40 @@ func cycle(ctx context.Context, size, line int) ([]uint32, error) {
 	return links, nil
 }
 
-func memoryTiming(size, line int) func(context.Context, *Result) error {
-	var (
-		links  []uint32
-		cursor uint32
-	)
+func (set *workingSet) prepare(ctx context.Context) (time.Duration, error) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
 
-	return func(ctx context.Context, result *Result) error {
-		if links == nil {
-			var err error
+	if set.links != nil || ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 
-			links, err = cycle(ctx, size, line)
-			if err != nil {
-				return err
-			}
+	start := time.Now()
+
+	links, err := cycle(ctx, set.size, set.line)
+	if err == nil {
+		var cursor uint32
+
+		for range 1024 {
+			cursor = links[cursor]
+		}
+
+		runtime.KeepAlive(cursor)
+		set.links = links
+	}
+
+	return time.Since(start), err
+}
+
+func memorySource(name string, size, line int) Source {
+	set := &workingSet{size: size, line: line}
+
+	var cursor uint32
+
+	observe := func(ctx context.Context, result *Result) error {
+		_, err := set.prepare(ctx)
+		if err != nil {
+			return err
 		}
 
 		method, read := counter()
@@ -133,10 +161,12 @@ func memoryTiming(size, line int) func(context.Context, *Result) error {
 
 		return measureAdaptive(ctx, result, read, memorySamples, func() {
 			for range 128 {
-				cursor = links[cursor]
+				cursor = set.links[cursor]
 			}
 		})
 	}
+
+	return Source{Name: name, Group: "cpu-timing", Kind: Observation, working: set, observe: observe}
 }
 
 // Measure the effective counter spacing, including read overhead. Scale

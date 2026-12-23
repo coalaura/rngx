@@ -52,9 +52,11 @@ type rawSeries struct {
 	Planned    int // Zero means no predetermined fixed size.
 	Truncated  bool
 	Attempts   int
+	Deferred   int
 	Rejected   int
 	Reasons    map[string]int
 	Latency    time.Duration
+	Setup      time.Duration
 	ReadTime   time.Duration
 	Expected   int
 	Group      string
@@ -74,9 +76,11 @@ type reading struct {
 type capture struct {
 	planned    int
 	attempts   int
+	deferred   int
 	rejected   int
 	reasons    map[string]int
 	latency    time.Duration
+	setup      time.Duration
 	readTime   atomic.Int64
 	unresolved atomic.Bool
 	baselines  atomic.Int32
@@ -97,17 +101,24 @@ type pairedStats struct {
 }
 
 func (tap *capture) record(result *Result) {
-	tap.attempts++
+	if result.attempted {
+		tap.attempts++
+	} else {
+		tap.deferred++
+	}
+
 	tap.latency += result.Duration
 
 	if result.Err != nil {
-		tap.rejected++
+		if result.attempted {
+			tap.rejected++
+		}
 
 		if tap.reasons == nil {
 			tap.reasons = make(map[string]int)
 		}
 
-		tap.reasons[rejection(result.Err)]++
+		tap.reasons[Rejection(result.Err)]++
 
 		if errors.Is(result.Err, ErrQuarantined) {
 			if tap.details == nil {
@@ -152,35 +163,6 @@ func healthDetail(err error) string {
 	return "health check"
 }
 
-func rejection(err error) string {
-	switch {
-	case errors.Is(err, errBaseline):
-		return "baseline"
-	case errors.Is(err, errBackoff):
-		return "deferred"
-	case errors.Is(err, errUnscheduled):
-		return "counter stopped or multiplexed"
-	case errors.Is(err, errVariation):
-		return "insufficient variation"
-	case errors.Is(err, errSharedClock):
-		return "shared rate or within bracket uncertainty"
-	case errors.Is(err, errUnresolved):
-		return "insufficient clock resolution"
-	case errors.Is(err, ErrInactive):
-		return "inactive"
-	case errors.Is(err, ErrUnavailable):
-		return "unavailable"
-	case errors.Is(err, ErrQuarantined):
-		return "quarantined"
-	case errors.Is(err, errTimer):
-		return "timer"
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		return "timeout/canceled"
-	default:
-		return "read/check failure"
-	}
-}
-
 func (tap *capture) offer(elapsed time.Duration, value int64) {
 	tap.push(reading{elapsed: elapsed, value: value})
 }
@@ -208,7 +190,16 @@ func (stats *pairedStats) add(first, second float64) {
 }
 
 func (stats *pairedStats) correlation() float64 {
-	return stats.covariance / math.Sqrt(stats.varianceLeft*stats.varianceRight)
+	if stats.count < 2 || stats.varianceLeft <= 0 || stats.varianceRight <= 0 {
+		return math.NaN()
+	}
+
+	value := stats.covariance / math.Sqrt(stats.varianceLeft*stats.varianceRight)
+	if math.IsInf(value, 0) {
+		return math.NaN()
+	}
+
+	return min(1, max(-1, value))
 }
 
 // Test-only, marginal most-common-value estimate. Even a deterministic
@@ -238,7 +229,7 @@ func (trial *rawSeries) iidMarginalEstimate(entropy float64) (float64, string) {
 		return math.NaN(), "truncated capture"
 	case trial.Planned <= 0:
 		return math.NaN(), "adaptive or unspecified capture size"
-	case trial.Failure != "" || trial.Rejected != 0 || trial.Attempts != max(1, trial.Expected):
+	case trial.Failure != "" || trial.Rejected != 0 || trial.Deferred != 0 || trial.Attempts != max(1, trial.Expected):
 		return math.NaN(), "failed, rejected or unplanned collection"
 	case count != trial.Planned || len(trial.Times) != count:
 		return math.NaN(), "capture does not match fixed plan"
@@ -557,6 +548,19 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, e
 		}
 	}
 
+	// Fault in the shared working sets before opening any activity baseline.
+	// No samples or health histories are consumed by this cold-start phase.
+	setup, stopSetup := context.WithTimeout(ctx, collectionTimeout)
+
+	for index := range sources {
+		set := sources[index].working
+		if set != nil {
+			captures[index].setup, _ = set.prepare(setup)
+		}
+	}
+
+	stopSetup()
+
 	// Each loop owns disjoint result and capture slots. All acquisitions still
 	// go through the same bounded registry, including late or blocked reads.
 	start = time.Now()
@@ -633,7 +637,7 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, e
 			trial := tap.lanes[lane].series(name+"/"+label, result)
 			trial.Role = label
 
-			if tap.rejected > 0 || tap.attempts < trial.Expected {
+			if tap.rejected > 0 || tap.deferred > 0 || tap.attempts < trial.Expected {
 				trial.Assurance = Rejected
 			}
 
@@ -675,7 +679,7 @@ func holdActivityRound(ctx context.Context, _ *Result) error {
 	case <-ctx.Done():
 	}
 
-	return ErrInactive
+	return errBackoff
 }
 
 // Continue both changed and inactive probes. Only consult mutable device
@@ -697,11 +701,12 @@ func pollSensors(ctx context.Context, registry *Registry, sensors []int, sources
 		for _, index := range sensors {
 			tap := &captures[index]
 
-			if tap.attempts >= sensorLimit || len(tap.stream) >= sensorLimit {
+			scheduled := tap.attempts + tap.deferred
+			if scheduled >= sensorLimit || len(tap.stream) >= sensorLimit {
 				continue
 			}
 
-			if tap.attempts > 0 && (next[index].IsZero() || !next[index].Before(wake)) {
+			if scheduled > 0 && (next[index].IsZero() || !next[index].Before(wake)) {
 				continue
 			}
 
@@ -914,10 +919,12 @@ func TestSensorAssessment(t *testing.T) {
 
 func (tap *capture) statistics(trial *rawSeries) {
 	trial.Attempts = tap.attempts
+	trial.Deferred = tap.deferred
 	trial.Rejected = tap.rejected
 	trial.Reasons = tap.reasons
 	trial.Details = tap.details
 	trial.Latency = tap.latency
+	trial.Setup = tap.setup
 	trial.Baselines = int(tap.baselines.Load())
 	trial.Idle = int(tap.idle.Load())
 	trial.ReadTime = time.Duration(tap.readTime.Load())
@@ -962,7 +969,7 @@ func (tap *capture) series(name string, result *Result) rawSeries {
 	}
 
 	if result.Err != nil {
-		trial.Failure = rejection(result.Err)
+		trial.Failure = Rejection(result.Err)
 	}
 
 	if trial.Truncated {
@@ -1112,6 +1119,25 @@ func TestCounterBinWeighting(t *testing.T) {
 	timing, _ := binMean(&trial, 0, sharedBin)
 	if gauge != 15 || timing != 15 {
 		t.Fatal("normalized a non-activity counter or gauge", timing, gauge)
+	}
+}
+
+func TestCorrelationBounds(t *testing.T) {
+	stats := pairedStats{count: 2, varianceLeft: 1, varianceRight: 1, covariance: math.Nextafter(1, 2)}
+	if stats.correlation() != 1 {
+		t.Fatal(stats.correlation())
+	}
+
+	stats.covariance *= -1
+
+	if stats.correlation() != -1 {
+		t.Fatal(stats.correlation())
+	}
+
+	stats.varianceLeft = 0
+
+	if !math.IsNaN(stats.correlation()) {
+		t.Fatal("constant series has a correlation")
 	}
 }
 

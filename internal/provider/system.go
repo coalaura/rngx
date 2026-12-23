@@ -24,12 +24,11 @@ func appendSystem(sources []Source) []Source {
 	// One dependent load per page puts pressure on translations, without
 	// assuming any particular TLB miss rate or physical page size.
 	page := os.Getpagesize()
-	traverse := memoryTiming(min(256*page, 2<<20), page)
 
 	sources = append(sources,
 		Source{Name: "page-allocation", Group: "cpu-timing", Kind: Observation, observe: pageLatency(false)},
 		Source{Name: "page-first-touch", Group: "cpu-timing", Kind: Observation, observe: pageLatency(true)},
-		Source{Name: "page-traversal", Group: "cpu-timing", Kind: Observation, observe: traverse},
+		memorySource("page-traversal", min(256*page, 2<<20), page),
 		Source{Name: "clock-comparison", Group: "clock", Kind: Observation, lanes: clockLanes, observe: clockComparison},
 	)
 

@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -19,15 +21,62 @@ func appendReadLatency(sources []Source) []Source {
 func cachedSource(reason error) Source {
 	source := Source{Name: "storage:cached-read", Group: "storage", Kind: Observation, observe: readLatency}
 
-	if reason != nil {
-		failure := fmt.Errorf("%w: cached executable: %w", ErrUnavailable, reason)
+	if reason == nil {
+		return source
+	}
 
-		source.observe = func(context.Context, *Result) error {
+	failure := fmt.Errorf("%w: cached executable: %w", ErrUnavailable, reason)
+
+	if unsupported(reason) {
+		source.disabled = failure
+		source.observe = unsupportedObservation
+
+		return source
+	}
+
+	var lock sync.Mutex
+
+	first := true
+
+	source.observe = func(ctx context.Context, result *Result) error {
+		err := ctx.Err()
+		if err != nil {
+			return err
+		}
+
+		if !lock.TryLock() {
+			return errBusy
+		}
+
+		defer lock.Unlock()
+
+		if first {
+			first = false
+			result.attempted = false // Reporting the discovery probe, not a fresh read.
+
 			return failure
 		}
+
+		if reason != nil {
+			reason = checkExecutable()
+			if reason != nil {
+				return fmt.Errorf("%w: cached executable: %w", ErrUnavailable, reason)
+			}
+		}
+
+		return readLatency(ctx, result)
 	}
 
 	return source
+}
+
+func unsupportedObservation(ctx context.Context, _ *Result) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	return errors.ErrUnsupported
 }
 
 func checkExecutable() error {
@@ -39,7 +88,7 @@ func checkExecutable() error {
 	}
 
 	if stat.Mode&unix.S_IFMT != unix.S_IFREG || unix.Major(uint64(stat.Dev)) == 0 {
-		return fmt.Errorf("requires a regular file on a block device")
+		return fmt.Errorf("%w: requires a regular file on a block device", errors.ErrUnsupported)
 	}
 
 	var filesystem unix.Statfs_t
@@ -50,7 +99,7 @@ func checkExecutable() error {
 	}
 
 	if filesystem.Type != unix.EXT4_SUPER_MAGIC && filesystem.Type != unix.XFS_SUPER_MAGIC {
-		return fmt.Errorf("unsupported filesystem %#x (requires ext4 or XFS)", filesystem.Type)
+		return fmt.Errorf("%w: filesystem %#x (requires ext4 or XFS)", errors.ErrUnsupported, filesystem.Type)
 	}
 
 	file, err := openExecutable()

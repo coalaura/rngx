@@ -39,17 +39,24 @@ func openEvent(config uint64) (int, error) {
 func appendPerformance(sources []Source) []Source {
 	for config, name := range performanceEvents {
 		fd, err := openEvent(uint64(config))
-		if err != nil {
-			if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS) {
-				break
-			}
+		if unsupported(err) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
+			sources = append(sources, Source{Name: "perf:" + name, Group: "cpu-timing", Kind: Observation, disabled: errors.ErrUnsupported, observe: unsupportedObservation})
 
 			continue
 		}
 
-		unix.Close(fd)
+		if err == nil {
+			unix.Close(fd)
+		}
 
 		var probe performanceProbe
+
+		switch config {
+		case unix.PERF_COUNT_HW_CACHE_MISSES:
+			probe.set = &workingSet{size: 8 << 20, line: 64}
+		case unix.PERF_COUNT_HW_INSTRUCTIONS, unix.PERF_COUNT_HW_BRANCH_INSTRUCTIONS, unix.PERF_COUNT_HW_BRANCH_MISSES, unix.PERF_COUNT_HW_CACHE_REFERENCES:
+			probe.set = &workingSet{size: 1 << 20, line: 64}
+		}
 
 		observe := func(ctx context.Context, result *Result) error {
 			err := ctx.Err()
@@ -58,21 +65,10 @@ func appendPerformance(sources []Source) []Source {
 			}
 
 			if !probe.mu.TryLock() {
-				return ErrUnavailable
+				return errBusy
 			}
 
 			defer probe.mu.Unlock()
-
-			if time.Now().Before(probe.next) {
-				return errBackoff
-			}
-
-			if config == unix.PERF_COUNT_HW_CACHE_MISSES && probe.links == nil {
-				probe.links, err = cycle(ctx, 8<<20, 64)
-				if err != nil {
-					return err
-				}
-			}
 
 			// pid=0, cpu=-1 tracks this task, not the goroutine.
 			runtime.LockOSThread()
@@ -85,11 +81,18 @@ func appendPerformance(sources []Source) []Source {
 
 			defer unix.Close(fd)
 
+			if probe.set != nil {
+				_, err = probe.set.prepare(ctx)
+				if err != nil {
+					return err
+				}
+			}
+
 			result.Method = "perf user thread " + name
 
 			var record [24]byte
 
-			err = probe.measure(ctx, result, config, func() (uint64, error) {
+			return probe.measure(ctx, result, config, func() (uint64, error) {
 				count, err := unix.Read(fd, record[:])
 				if err != nil {
 					return 0, err
@@ -97,18 +100,15 @@ func appendPerformance(sources []Source) []Source {
 
 				return parseEvent(record[:count])
 			})
-
-			if errors.Is(err, ErrInactive) {
-				probe.delay = min(max(2*probe.delay, time.Second), time.Minute)
-				probe.next = time.Now().Add(probe.delay)
-			} else if err == nil {
-				probe.delay = 0
-			}
-
-			return err
 		}
 
-		sources = append(sources, Source{Name: "perf:" + name, Group: "cpu-timing", Kind: Observation, observe: observe})
+		source := Source{Name: "perf:" + name, Group: "cpu-timing", Kind: Observation, observe: observe}
+
+		if err == nil {
+			source.working = probe.set
+		}
+
+		sources = append(sources, source)
 	}
 
 	return sources
@@ -116,18 +116,14 @@ func appendPerformance(sources []Source) []Source {
 
 type performanceProbe struct {
 	mu     sync.Mutex
-	next   time.Time
-	delay  time.Duration
-	links  []uint32
+	set    *workingSet
 	cursor uint32
 }
 
 func (probe *performanceProbe) measure(ctx context.Context, result *Result, config int, read eventReader) error {
-	// Retired instructions and branches mostly count the loop itself for
-	// fixed work. Measure work completed in a bounded time slice instead.
-	timed := config == unix.PERF_COUNT_HW_INSTRUCTIONS || config == unix.PERF_COUNT_HW_BRANCH_INSTRUCTIONS
+	timed := probe.set != nil && config != unix.PERF_COUNT_HW_CACHE_MISSES
 	if timed {
-		result.Method += ", monotonic throughput"
+		result.Method += ", timed dependent loads"
 	}
 
 	state := uint64(1)
@@ -141,18 +137,10 @@ func (probe *performanceProbe) measure(ctx context.Context, result *Result, conf
 
 		switch {
 		case timed:
-			start := time.Now()
-
-			for range 256 {
-				state = workload(state)
-
-				if time.Since(start) >= 20*time.Microsecond {
-					break
-				}
-			}
-		case probe.links != nil:
+			probe.cursor = timedWalk(probe.set.links, config == unix.PERF_COUNT_HW_BRANCH_MISSES)
+		case probe.set != nil:
 			for range 512 {
-				probe.cursor = probe.links[probe.cursor]
+				probe.cursor = probe.set.links[probe.cursor]
 			}
 		default:
 			state = workload(state)
@@ -171,6 +159,30 @@ func (probe *performanceProbe) measure(ctx context.Context, result *Result, conf
 
 		return int64(after - before), nil
 	})
+}
+
+// Every sample starts on the same line and follows the same prefix.
+// Small batches expose throughput changes; the optional branch skips
+// ahead on alternating line parity. Only PMU deltas enter the series.
+func timedWalk(links []uint32, branch bool) uint32 {
+	start := time.Now()
+
+	var cursor uint32
+
+	for range 1024 {
+		for range 16 {
+			cursor = links[cursor]
+			if branch && cursor&16 != 0 {
+				cursor = links[cursor]
+			}
+		}
+
+		if time.Since(start) >= 12*time.Microsecond {
+			break
+		}
+	}
+
+	return cursor
 }
 
 func parseEvent(record []byte) (uint64, error) {

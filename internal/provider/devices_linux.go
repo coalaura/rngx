@@ -46,9 +46,15 @@ func appendDevices(sources []Source) []Source {
 }
 
 func attribute(path string) string {
+	value, _ := readAttribute(path)
+
+	return value
+}
+
+func readAttribute(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return ""
+		return "", err
 	}
 
 	defer file.Close()
@@ -56,11 +62,15 @@ func attribute(path string) string {
 	var buffer [128]byte
 
 	count, err := file.Read(buffer[:])
-	if err != nil || count == len(buffer) {
-		return ""
+	if err != nil {
+		return "", err
 	}
 
-	return strings.TrimSpace(string(buffer[:count]))
+	if count == len(buffer) {
+		return "", errors.New("oversized attribute")
+	}
+
+	return strings.TrimSpace(string(buffer[:count])), nil
 }
 
 func currentDriver() string {

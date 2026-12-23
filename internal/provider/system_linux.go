@@ -29,24 +29,33 @@ func procReader() func() (counters, error) {
 	buffer := make([]byte, 128<<10)
 
 	return func() (counters, error) {
-		return parseSystem(readSystemStat(buffer))
+		text, err := readSystemStat(buffer)
+		if err != nil {
+			return counters{}, err
+		}
+
+		return parseSystem(text)
 	}
 }
 
-func readSystemStat(buffer []byte) []byte {
+func readSystemStat(buffer []byte) ([]byte, error) {
 	file, err := os.Open("/proc/stat")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 
 	defer file.Close()
 
 	count, err := io.ReadFull(file, buffer)
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil
+	if err == nil {
+		return nil, io.ErrShortBuffer
 	}
 
-	return buffer[:count]
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+
+	return buffer[:count], nil
 }
 
 func parseSystem(text []byte) (counters, error) {
@@ -100,13 +109,16 @@ func powerProbe(name, label string, gauge bool, paths ...string) *activity {
 			)
 
 			for index, path := range paths {
-				text := readStat(path, buffer[:])
+				text, err := readStat(path, buffer[:])
+				if err != nil {
+					return counters{}, err
+				}
 
 				if label == "power" {
 					// Battery current direction can make power_now negative.
 					value, err := strconv.ParseInt(string(text), 10, 63)
 					if err != nil {
-						return counters{}, ErrUnavailable
+						return counters{}, err
 					}
 
 					values[index] = uint64(value + 1<<62)
@@ -116,7 +128,7 @@ func powerProbe(name, label string, gauge bool, paths ...string) *activity {
 
 				value, err := strconv.ParseUint(string(text), 10, 63)
 				if err != nil {
-					return counters{}, ErrUnavailable
+					return counters{}, err
 				}
 
 				values[index] = value

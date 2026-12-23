@@ -492,6 +492,103 @@ func TestFullRegistryKeepsQuarantine(t *testing.T) {
 	}
 }
 
+func TestSharedWorkerAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var registry Registry
+
+		busy := make([]Source, maxWorkers)
+		release := make(chan struct{})
+
+		for index := range busy {
+			busy[index] = Source{
+				Name: fmt.Sprintf("busy%d", index),
+				Kind: Observation,
+				observe: func(context.Context, *Result) error {
+					<-release
+
+					return ErrInactive
+				},
+			}
+		}
+
+		go registry.Collect(t.Context(), busy)
+
+		synctest.Wait()
+
+		probe := &activity{name: "activity", read: func() (counters, error) {
+			return counters{1}, nil
+		}}
+
+		sources := []Source{probe.source()}
+		denied := registry.Collect(t.Context(), sources)[0]
+
+		time.AfterFunc(time.Millisecond, func() {
+			close(release)
+		})
+
+		admitted := registry.Collect(t.Context(), sources)[0]
+
+		if denied.attempted || !errors.Is(denied.Err, errBusy) || !admitted.attempted || !errors.Is(admitted.Err, errBaseline) {
+			t.Fatal(denied.Err, admitted.Err)
+		}
+	})
+}
+
+func TestAdaptiveRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			registry Registry
+			calls    int
+			tap      capture
+		)
+
+		observe := func(_ context.Context, result *Result) error {
+			calls++
+
+			if calls <= 3 {
+				return errVariation
+			}
+
+			if calls == 4 {
+				result.sample(123)
+
+				return nil
+			}
+
+			return errors.ErrUnsupported
+		}
+
+		sources := []Source{{Name: "probe", Kind: Observation, observe: observe}}
+
+		for range 4 {
+			result := registry.Collect(t.Context(), sources)[0]
+			tap.record(&result)
+		}
+
+		var trial rawSeries
+
+		tap.statistics(&trial)
+
+		report := acquisitionOf(&trial, 1, 1)
+		if calls != 3 || report.Scheduled != 4 || report.Deferred != 1 || report.Attempts != 3 || report.Accepted != 0 || report.Status != "insufficient variation" {
+			t.Fatal(calls, report)
+		}
+
+		time.Sleep(time.Second)
+
+		recovered := registry.Collect(t.Context(), sources)[0]
+		unsupported := registry.Collect(t.Context(), sources)[0]
+
+		time.Sleep(time.Minute)
+
+		skipped := registry.Collect(t.Context(), sources)[0]
+
+		if calls != 5 || recovered.Err != nil || !unsupported.attempted || skipped.attempted || Rejection(skipped.Err) != "unsupported" {
+			t.Fatal(calls, recovered.Err, unsupported.Err, skipped.Err)
+		}
+	})
+}
+
 func TestPollFairness(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var (

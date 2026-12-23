@@ -21,6 +21,7 @@ const (
 	maxSensors        = 128
 	sensorWorkers     = 8
 	maxPolls          = 16
+	admissionGrace    = 10 * time.Millisecond
 )
 
 type Kind string
@@ -37,6 +38,8 @@ type Source struct {
 	Exclusion string // Why this hardware path cannot supply direct physical output.
 	Read      func(context.Context, *Batch) error
 	observe   func(context.Context, *Result) error
+	working   *workingSet
+	disabled  error
 	nextPoll  func() time.Time
 	pollKey   string
 	burst     *activity
@@ -57,8 +60,9 @@ type Status struct {
 
 type Result struct {
 	Status
-	Data   []byte
-	timing *timingHistory
+	Data      []byte
+	attempted bool
+	timing    *timingHistory
 	// Optional synchronous diagnostic tap. The record is borrowed.
 	trace     func(int64, []byte)
 	traceAt   time.Time // Acquisition time for observations decoded in batches.
@@ -72,10 +76,11 @@ type response struct {
 }
 
 type poll struct {
-	device   string
-	state    *history
-	next     time.Time
-	attempts int
+	device    string
+	state     *history
+	next      time.Time
+	attempts  int
+	attempted bool
 }
 
 // Registry owns the non-evicting health histories for a set of sources.
@@ -93,6 +98,10 @@ var (
 	errVariation    = fmt.Errorf("%w: insufficient variation", ErrInactive)
 	errBaseline     = fmt.Errorf("%w: baseline", ErrInactive)
 	errBackoff      = fmt.Errorf("%w: poll deferred", ErrInactive)
+	errCooling      = fmt.Errorf("%w: deferred", ErrUnavailable)
+	errBusy         = fmt.Errorf("%w: resource contention", ErrUnavailable)
+	errCapacity     = fmt.Errorf("%w: worker limit", errBusy)
+	errReserved     = fmt.Errorf("%w: device reserved", errBusy)
 	errUnscheduled  = fmt.Errorf("%w: counter stopped or multiplexed", ErrInactive)
 	processRegistry Registry
 	workers         = make(chan struct{}, maxWorkers)
@@ -213,22 +222,31 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 		queue[index].next = start
 	}
 
-	launch := func(index int, device string) bool {
-		if pending == maxWorkers || len(workers) == cap(workers) {
-			return false
+	launch := func(index int, device string) error {
+		if pending == maxWorkers {
+			return errCapacity
+		}
+
+		state, err := registry.acquire(&sources[index], device)
+		if err != nil {
+			if !results[index].attempted {
+				results[index].Err = err
+			}
+
+			return err
 		}
 
 		pending++
+		results[index].attempted = true
 		results[index].Err = nil
-		state := registry.acquire(sources[index].Name, device)
 
-		if sources[index].burst != nil && state != nil {
+		if sources[index].burst != nil {
 			queue[index].state = state
 		}
 
 		go registry.collectOne(ctx, state, index, sources[index], device, replies)
 
-		return true
+		return nil
 	}
 
 	// Give baseline reads a head start, but reserve capacity for the
@@ -236,7 +254,10 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 	cursor := 0
 
 	for ctx.Err() == nil {
-		var wake time.Time
+		var (
+			wake    time.Time
+			blocked bool
+		)
 
 		for polling < sensorWorkers && len(queue) > 0 {
 			index, next := readyPoll(queue, rotation, active, time.Now())
@@ -255,28 +276,59 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 				continue
 			}
 
-			if !launch(index, job.device) {
+			rotation = index + 1
+
+			err := launch(index, job.device)
+			if errors.Is(err, errCapacity) {
+				blocked = true
+
 				break
 			}
 
-			active[job.device] = true
-			rotation = index + 1
-
 			job.next = time.Time{}
+
+			if errors.Is(err, errReserved) && time.Since(start) < admissionGrace {
+				job.next = time.Now().Add(250 * time.Microsecond)
+
+				blocked = true
+
+				continue
+			}
+
+			if err != nil {
+				continue
+			}
+
+			active[job.device] = true
+
 			job.attempts++
 
 			polling++
 		}
 
 		for cursor < len(sources) {
-			if sources[cursor].nextPoll == nil && !launch(cursor, "") {
-				break
+			if sources[cursor].nextPoll == nil {
+				err := launch(cursor, "")
+				if errors.Is(err, errCapacity) {
+					blocked = true
+
+					break
+				}
+
+				if err != nil {
+					regular--
+				}
 			}
 
 			cursor++
 		}
 
-		if pending == 0 {
+		// Other calls can release capacity without sending us a reply.
+		// Retry briefly, never waiting out a stuck syscall or extending ctx.
+		retry := blocked && pending < maxWorkers && time.Since(start) < admissionGrace
+		if retry {
+			wake = time.Now().Add(250 * time.Microsecond)
+		} else if pending == 0 {
 			break
 		}
 
@@ -303,6 +355,9 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 				polling--
 				delete(active, queue[index].device)
 				queue[index].next = reply.next
+				// One acquisition may include both a real poll and a cadence skip.
+				reply.result.attempted = reply.result.attempted || queue[index].attempted
+				queue[index].attempted = reply.result.attempted
 				reply.result.Duration += results[index].Duration
 
 				if sources[index].burst != nil {
@@ -348,7 +403,7 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 		result.Err = ctx.Err()
 
 		if result.Err == nil {
-			result.Err = ErrUnavailable
+			result.Err = errBusy
 		}
 	}
 
@@ -358,6 +413,7 @@ func (registry *Registry) collect(caller context.Context, sources []Source, time
 // Only the receiver owns the accumulated buffer. A cancelled worker can
 // finish late without racing Clear or writing into an accepted series.
 func (result *Result) mergeBurst(next *Result) {
+	result.attempted = next.attempted
 	if errors.Is(next.Err, ErrInactive) && result.Samples > 0 {
 		result.Duration = next.Duration
 
@@ -419,32 +475,31 @@ func readyPoll(queue []poll, rotation int, active map[string]bool, now time.Time
 func (registry *Registry) collectOne(ctx context.Context, state *history, index int, source Source, device string, replies chan<- response) {
 	started := measurementNow()
 
-	reply := response{index: index, result: Result{Source: source}}
+	reply := response{index: index, result: Result{Source: source, attempted: true}}
 	result := &reply.result
 
-	if state == nil {
-		result.Err = ErrUnavailable
+	if source.burst != nil {
+		result.Err = state.observe(ctx, result)
 	} else {
-		if source.burst != nil {
-			result.Err = state.observe(ctx, result)
-		} else {
-			result.Err = state.collect(ctx, result)
-		}
-
-		if source.nextPoll != nil && (errors.Is(result.Err, ErrInactive) || source.burst != nil && result.Err == nil) {
-			reply.next = source.nextPoll()
-		}
-
-		state.mu.Unlock()
-
-		if device != "" {
-			registry.mu.Lock()
-			delete(registry.reading, device)
-			registry.mu.Unlock()
-		}
-
-		<-workers
+		result.Err = state.collect(ctx, result)
 	}
+
+	result.attempted = result.attempted && !errors.Is(result.Err, errBackoff) && !errors.Is(result.Err, errBusy)
+	state.schedule(result)
+
+	if source.nextPoll != nil && (errors.Is(result.Err, ErrInactive) || source.burst != nil && result.Err == nil) {
+		reply.next = source.nextPoll()
+	}
+
+	state.mu.Unlock()
+
+	if device != "" {
+		registry.mu.Lock()
+		delete(registry.reading, device)
+		registry.mu.Unlock()
+	}
+
+	<-workers
 
 	result.Duration = measurementNow().Sub(started)
 
@@ -460,14 +515,41 @@ func (registry *Registry) collectOne(ctx context.Context, state *history, index 
 	}
 }
 
-func (registry *Registry) acquire(name, device string) *history {
+func (state *history) schedule(result *Result) {
+	if result.Err == nil {
+		state.misses = 0
+		state.retry = time.Time{}
+
+		return
+	}
+
+	if !result.attempted || state.failure != nil || errors.Is(result.Err, context.Canceled) {
+		return
+	}
+
+	if unsupported(result.Err) {
+		state.unsupported = true
+
+		return
+	}
+
+	// Polling sources already adapt their cadence to unchanged readings.
+	if result.Source.nextPoll != nil && errors.Is(result.Err, ErrInactive) {
+		return
+	}
+
+	state.misses = min(state.misses+1, 9)
+
+	if state.misses >= 3 {
+		state.retry = time.Now().Add(500 * time.Millisecond << (state.misses - 3))
+	}
+}
+
+func (registry *Registry) acquire(source *Source, device string) (*history, error) {
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 
-	// Hold the physical device across overlapping calls and cancellation.
-	if device != "" && (registry.reading[device] || len(registry.reading) >= sensorWorkers) {
-		return nil
-	}
+	name := source.Name
 
 	if registry.states == nil {
 		registry.states = make(map[string]*history)
@@ -477,7 +559,7 @@ func (registry *Registry) acquire(name, device string) *history {
 	if state == nil {
 		// Never evict a quarantine to make room for a new identity.
 		if len(registry.states) >= 256 {
-			return nil
+			return nil, errBusy
 		}
 
 		state = new(history)
@@ -485,7 +567,30 @@ func (registry *Registry) acquire(name, device string) *history {
 	}
 
 	if !state.mu.TryLock() {
-		return nil
+		return nil, errBusy
+	}
+
+	var denied error
+
+	switch {
+	case state.failure != nil:
+		denied = state.failure
+	case source.disabled != nil:
+		denied = source.disabled
+	case state.unsupported:
+		denied = errors.ErrUnsupported
+	case time.Now().Before(state.retry):
+		denied = errCooling
+	case device != "" && registry.reading[device]:
+		denied = errReserved
+	case device != "" && len(registry.reading) >= sensorWorkers:
+		denied = errCapacity
+	}
+
+	if denied != nil {
+		state.mu.Unlock()
+
+		return nil, denied
 	}
 
 	select {
@@ -498,10 +603,10 @@ func (registry *Registry) acquire(name, device string) *history {
 			registry.reading[device] = true
 		}
 
-		return state
+		return state, nil
 	default:
 		state.mu.Unlock()
 
-		return nil
+		return nil, errCapacity
 	}
 }

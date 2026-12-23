@@ -55,13 +55,16 @@ type acquisition struct {
 	Window    int            `json:"window"`
 	Source    string         `json:"source"`
 	Status    string         `json:"status"`
+	Scheduled int            `json:"scheduled"`
 	Attempts  int            `json:"attempts"`
+	Deferred  int            `json:"deferred"`
 	Accepted  int            `json:"accepted"`
 	Reasons   map[string]int `json:"not_accepted,omitempty"`
 	Details   map[string]int `json:"quarantine_causes,omitempty"`
 	Baselines int            `json:"burst_baselines,omitempty"`
 	Idle      int            `json:"burst_idle_polls,omitempty"`
 	Latency   time.Duration  `json:"collection_ns"`
+	Setup     time.Duration  `json:"setup_ns,omitempty"`
 	ReadTime  time.Duration  `json:"hardware_read_ns,omitempty"`
 	Method    string         `json:"method,omitempty"`
 }
@@ -139,13 +142,16 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 		Start:     start,
 		Window:    window,
 		Source:    trial.Collector,
+		Scheduled: trial.Attempts + trial.Deferred,
 		Attempts:  trial.Attempts,
+		Deferred:  trial.Deferred,
 		Accepted:  trial.Attempts - trial.Rejected,
 		Reasons:   trial.Reasons,
 		Details:   trial.Details,
 		Baselines: trial.Baselines,
 		Idle:      trial.Idle,
 		Latency:   trial.Latency,
+		Setup:     trial.Setup,
 		ReadTime:  trial.ReadTime,
 	}
 
@@ -155,8 +161,8 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 	}
 
 	switch trial.Base {
-	case "perf:instructions", "perf:branches":
-		result.Method = "user thread events in timed work"
+	case "perf:instructions", "perf:branches", "perf:branch-misses", "perf:cache-references":
+		result.Method = "user thread timed dependent loads"
 	case "perf:cache-misses":
 		result.Method = "user thread pointer walk"
 	case "clock-comparison":
@@ -169,13 +175,19 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 	case result.Accepted > 0:
 		result.Status = "accepted"
 
-		if trial.Rejected > 0 || trial.Truncated || trial.Attempts < trial.Expected {
+		if trial.Rejected > 0 || trial.Deferred > 0 || trial.Truncated || trial.Attempts < trial.Expected {
 			result.Status = "partial"
 		}
-	case trial.Attempts == 0:
+	case result.Scheduled == 0:
 		result.Status = "not attempted"
-	case trial.Reasons["timeout/canceled"]+trial.Reasons["read/check failure"] > 0:
-		result.Status = "failed"
+	case trial.Reasons["permission denied"] > 0:
+		result.Status = "permission denied"
+	case trial.Reasons["unsupported"] > 0:
+		result.Status = "unsupported"
+	case trial.Reasons["timeout"] > 0:
+		result.Status = "timeout"
+	case trial.Reasons["read failed"] > 0:
+		result.Status = "read failed"
 	case trial.Reasons["unavailable"]+trial.Reasons["counter stopped or multiplexed"] > 0:
 		result.Status = "unavailable"
 	case trial.Reasons["insufficient variation"]+trial.Reasons["shared rate or within bracket uncertainty"]+trial.Reasons["insufficient clock resolution"] > 0:
@@ -184,6 +196,8 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 		result.Status = "inactive"
 	case trial.Reasons["baseline"] > 0:
 		result.Status = "baseline"
+	case trial.Reasons["resource contention"] > 0:
+		result.Status = "resource contention"
 	default:
 		result.Status = trial.Failure
 	}
@@ -314,7 +328,7 @@ func describe(trial *rawSeries, prior []int64) summary {
 	}
 
 	incomplete := trial.Planned > 0 && (len(values) != trial.Planned || trial.Attempts != trial.Expected)
-	if trial.Assurance == "" || trial.Rejected > 0 || trial.Truncated || trial.Failure != "" || incomplete || len(values) == 0 {
+	if trial.Assurance == "" || trial.Rejected > 0 || trial.Deferred > 0 || trial.Truncated || trial.Failure != "" || incomplete || len(values) == 0 {
 		row.Assurance = Rejected
 	}
 
@@ -512,7 +526,7 @@ func TestRawCollectors(t *testing.T) {
 	}
 
 	report := assessmentReport{
-		Schema:          "rngx-descriptive-v3",
+		Schema:          "rngx-descriptive-v4",
 		Target:          runtime.GOOS + "/" + runtime.GOARCH,
 		Go:              runtime.Version(),
 		Timer:           timerName,
@@ -738,7 +752,7 @@ func TestAssessmentReport(t *testing.T) {
 	}
 
 	trial.Rejected++
-	trial.Reasons = map[string]int{rejection(fmt.Errorf("private-machine-id: %w", ErrQuarantined)): 1}
+	trial.Reasons = map[string]int{Rejection(fmt.Errorf("private-machine-id: %w", ErrQuarantined)): 1}
 
 	failed := describe(&trial, nil)
 

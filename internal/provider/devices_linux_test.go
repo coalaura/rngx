@@ -13,6 +13,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type testTPM struct {
@@ -183,6 +185,85 @@ func TestSensorOverlap(t *testing.T) {
 			t.Fatal("waited for an idle sensor or reused a change")
 		}
 	})
+}
+
+func TestPerformanceWarmup(t *testing.T) {
+	set := &workingSet{size: 64 << 10, line: 64}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := set.prepare(ctx)
+	if !errors.Is(err, context.Canceled) || set.links != nil {
+		t.Fatal("canceled setup published a working set")
+	}
+
+	_, err = set.prepare(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first := &set.links[0]
+
+	duration, err := set.prepare(t.Context())
+	if err != nil || duration != 0 || first != &set.links[0] {
+		t.Fatal("steady state repeated initialization")
+	}
+
+	probe := performanceProbe{set: set}
+
+	constant := func() (uint64, error) {
+		return 42, nil
+	}
+
+	// Neither the wall clock nor the cursor can rescue a stuck PMU.
+	err = probe.measure(t.Context(), new(Result), unix.PERF_COUNT_HW_BRANCH_MISSES, constant)
+	if !errors.Is(err, errTimer) {
+		t.Fatal(err)
+	}
+}
+
+func TestSensorAliases(t *testing.T) {
+	root := t.TempDir()
+	paths := []string{"thermal/zone/temp", "hwmon/chip/temp1_input", "hwmon/chip/temp2_input", "power_supply/BAT/voltage_now", "hwmon/battery/in0_input", "powercap/pkg:0/energy_uj", "powercap/pkg:0:1/energy_uj"}
+
+	for _, path := range paths {
+		file := filepath.Join(root, path)
+
+		err := os.MkdirAll(filepath.Dir(file), 0700)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = os.WriteFile(file, []byte("42"), 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	links := map[string]string{"hwmon/chip/device": "thermal/zone", "hwmon/battery/device": "power_supply/BAT", "hwmon/chip/energy1_input": paths[5], "hwmon/alias": "hwmon/chip"}
+
+	for link, target := range links {
+		err := os.Symlink(filepath.Join(root, target), filepath.Join(root, link))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sources := discoverSensors(nil, root)
+	if len(sources) != 5 {
+		t.Fatalf("expected two temperatures, two energy domains and one voltage: %v", sources)
+	}
+
+	groups := make(map[string]int)
+
+	for _, source := range sources {
+		groups[source.Group]++
+	}
+
+	if len(groups) != 3 || groups["telemetry:"+filepath.Join(root, "thermal/zone")] != 2 || groups["telemetry:"+filepath.Join(root, "powercap/pkg:0")] != 2 {
+		t.Fatal(groups)
+	}
 }
 
 func TestSensorDiscovery(t *testing.T) {

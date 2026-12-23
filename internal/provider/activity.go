@@ -53,7 +53,7 @@ func (probe *activity) nextPoll() time.Time {
 
 func (probe *activity) observe(ctx context.Context, result *Result) error {
 	if !probe.mu.TryLock() {
-		return ErrUnavailable
+		return errBusy
 	}
 
 	defer probe.mu.Unlock()

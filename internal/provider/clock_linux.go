@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -23,6 +24,11 @@ func clockTime(clockID int32) (int64, error) {
 }
 
 func hardwareClock(path string) func(context.Context, *Result) error {
+	var (
+		noPrecise  atomic.Bool
+		noExtended atomic.Bool
+	)
+
 	return func(ctx context.Context, result *Result) error {
 		device, err := openDevice(path, "/sys/class/ptp/"+filepath.Base(path), os.O_RDONLY)
 		if err != nil {
@@ -39,6 +45,10 @@ func hardwareClock(path string) func(context.Context, *Result) error {
 		)
 
 		result.Method = "PTP precise"
+
+		if noPrecise.Load() {
+			result.Method = "PTP extended"
+		}
 
 		for index := range points {
 			err = ctx.Err()
@@ -63,7 +73,15 @@ func hardwareClock(path string) func(context.Context, *Result) error {
 					return err
 				}
 
+				if unsupported(err) {
+					noPrecise.Store(true)
+				}
+
 				result.Method = "PTP extended"
+			}
+
+			if result.Method == "PTP extended" && noExtended.Load() {
+				result.Method = "PTP bracketed"
 			}
 
 			if result.Method == "PTP extended" {
@@ -84,6 +102,10 @@ func hardwareClock(path string) func(context.Context, *Result) error {
 
 				if index > 0 {
 					return err
+				}
+
+				if unsupported(err) {
+					noExtended.Store(true)
 				}
 
 				result.Method = "PTP bracketed"

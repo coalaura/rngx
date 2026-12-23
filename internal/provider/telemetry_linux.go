@@ -9,7 +9,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type sensor struct {
@@ -27,6 +30,14 @@ type candidate struct {
 	group    string
 	interval time.Duration
 	rank     int
+}
+
+type sensorDevice struct {
+	class, group string
+}
+
+type attributeID struct {
+	device, inode uint64
 }
 
 var sensorFamilies = []string{"energy", "power", "in", "curr", "fan", "temp", "voltage", "current", "charge", "capacity"}
@@ -52,11 +63,11 @@ func (probe *sensor) nextPoll() time.Time {
 
 func (probe *sensor) read(result *Result) error {
 	start := time.Now()
-	text := attribute(probe.path)
+	text, err := readAttribute(probe.path)
 	end := time.Now()
 
-	if text == "" {
-		return ErrUnavailable
+	if err != nil {
+		return err
 	}
 
 	value, err := strconv.ParseInt(text, 10, 64)
@@ -124,16 +135,56 @@ func appendSensors(sources []Source) []Source {
 	return discoverSensors(sources, "/sys/class")
 }
 
-func sensorGroup(path string) string {
+func backingDevice(path string) string {
 	device, err := filepath.EvalSymlinks(filepath.Join(path, "device"))
-	if err != nil {
-		device, err = filepath.EvalSymlinks(path)
-		if err != nil {
-			device = path
+	if err == nil {
+		return device
+	}
+
+	parent := filepath.Dir(path)
+
+	switch filepath.Base(parent) {
+	case "hwmon", "power_supply":
+		return filepath.Dir(parent)
+	}
+
+	return path
+}
+
+// Only translate the standard single-channel bridges when hwmon is
+// attached directly to the exporting class device. Sibling drivers on
+// the same bus may use the same labels and channel numbers independently.
+func bridgedAttribute(class, name string) string {
+	switch class {
+	case "thermal":
+		if name == "temp1_input" {
+			return "temp"
+		}
+	case "power_supply":
+		switch name {
+		case "temp1_input":
+			return "temp"
+		case "in0_input":
+			return "voltage_now"
+		case "curr1_input":
+			return "current_now"
+		case "power1_input":
+			return "power_now"
 		}
 	}
 
-	return "telemetry:" + device
+	return ""
+}
+
+func attributeIdentity(path string) attributeID {
+	var stat unix.Stat_t
+
+	err := unix.Stat(path, &stat)
+	if err != nil {
+		return attributeID{}
+	}
+
+	return attributeID{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
 }
 
 // Keep only the best maxSensors candidates per family. Rank by channel
@@ -171,14 +222,40 @@ func discoverSensors(sources []Source, root string) []Source {
 	// Round-robin across families so many temperature probes cannot
 	// crowd out energy counters, fans or battery measurements.
 	families := make(map[string][]candidate, len(sensorFamilies))
-	classes := []string{"powercap", "power_supply", "hwmon", "thermal"}
+	classes := []string{"powercap", "power_supply", "thermal", "hwmon"}
+	devices := make(map[string]sensorDevice)
+	seen := make(map[attributeID]bool, maxSensors)
 
 	for _, class := range classes {
 		base := filepath.Join(root, class)
 
 		for _, device := range directory(base) {
 			path := filepath.Join(base, device)
-			group := sensorGroup(path)
+
+			canonical, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				continue
+			}
+
+			backing := backingDevice(canonical)
+			if backing == root {
+				backing = canonical
+			}
+
+			parent := devices[backing]
+			group := "telemetry:" + backing
+
+			if parent.group != "" {
+				group = parent.group
+			} else if class == "powercap" && backing == canonical && strings.Contains(device, ":") {
+				// Nested domains share a package, not a counter.
+				packageID, domain, _ := strings.Cut(device, ":")
+				zone, _, _ := strings.Cut(domain, ":")
+
+				group = "telemetry:" + filepath.Join(base, packageID+":"+zone)
+			}
+
+			devices[canonical] = sensorDevice{class: class, group: group}
 			interval, _ := strconv.ParseUint(attribute(path+"/update_interval"), 10, 32)
 			delay := max(time.Duration(interval)*time.Millisecond, time.Millisecond)
 
@@ -186,6 +263,20 @@ func discoverSensors(sources []Source, root string) []Source {
 				family := sensorFamily(name)
 				if !slices.Contains(sensorFamilies, family) {
 					continue
+				}
+
+				identity := attributeIdentity(filepath.Join(path, name))
+				if identity.inode == 0 || seen[identity] {
+					continue
+				}
+
+				seen[identity] = true
+
+				if class == "hwmon" {
+					alias := bridgedAttribute(parent.class, name)
+					if alias != "" && seen[attributeIdentity(filepath.Join(backing, alias))] {
+						continue
+					}
 				}
 
 				families[family] = addCandidate(families[family], path, name, group, delay)

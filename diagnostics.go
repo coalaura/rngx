@@ -1,11 +1,9 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"strings"
 	"time"
 
@@ -119,20 +117,15 @@ func (summary *diagnostics) report(status provider.Status) {
 	}
 
 	switch {
-	case errors.Is(status.Err, provider.ErrInactive):
-		row.health = "Inactive"
-	case errors.Is(status.Err, provider.ErrUnavailable), errors.Is(status.Err, fs.ErrNotExist), errors.Is(status.Err, fs.ErrPermission):
-		row.health = "Unavailable"
 	case errors.Is(status.Err, provider.ErrGroupSelected):
 		row.health = "Shared group"
 	case errors.Is(status.Err, provider.ErrQuarantined):
 		row.health = "Health failed"
-	case errors.Is(status.Err, context.DeadlineExceeded), errors.Is(status.Err, context.Canceled):
-		row.health = "Interrupted"
 	case errors.Is(status.Err, generator.ErrExcluded):
 		row.health = "Excluded"
 	default:
-		row.health = "Read failed"
+		reason := provider.Rejection(status.Err)
+		row.health = strings.ToUpper(reason[:1]) + reason[1:]
 	}
 }
 

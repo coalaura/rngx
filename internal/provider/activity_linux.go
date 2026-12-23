@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -229,15 +230,25 @@ func networkReader(path, index string) func() (counters, error) {
 		var values counters
 
 		for lane, file := range paths {
-			value, err := strconv.ParseUint(string(readStat(file, buffer[:])), 10, 64)
+			text, err := readStat(file, buffer[:])
 			if err != nil {
-				return counters{}, ErrUnavailable
+				return counters{}, err
+			}
+
+			value, err := strconv.ParseUint(string(text), 10, 64)
+			if err != nil {
+				return counters{}, errors.Join(ErrUnavailable, err)
 			}
 
 			values[lane] = value
 		}
 
-		if string(readStat(identity, buffer[:])) != index {
+		current, err := readStat(identity, buffer[:])
+		if err != nil {
+			return counters{}, err
+		}
+
+		if string(current) != index {
 			return counters{}, ErrUnavailable
 		}
 
@@ -253,28 +264,42 @@ func blockReader(path, device string) func() (counters, error) {
 	var buffer [512]byte
 
 	return func() (counters, error) {
-		if string(readStat(identity, buffer[:])) != device {
+		current, err := readStat(identity, buffer[:])
+		if err != nil {
+			return counters{}, err
+		}
+
+		if string(current) != device {
 			return counters{}, ErrUnavailable
 		}
 
-		return parseBlock(readStat(stats, buffer[:]))
+		text, err := readStat(stats, buffer[:])
+		if err != nil {
+			return counters{}, err
+		}
+
+		return parseBlock(text)
 	}
 }
 
-func readStat(path string, buffer []byte) []byte {
+func readStat(path string, buffer []byte) ([]byte, error) {
 	file, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 
 	count, err := unix.Read(file, buffer)
 	unix.Close(file)
 
-	if err != nil || count <= 0 || count == len(buffer) {
-		return nil
+	if err != nil {
+		return nil, err
 	}
 
-	return bytes.TrimSpace(buffer[:count])
+	if count <= 0 || count == len(buffer) {
+		return nil, io.ErrUnexpectedEOF
+	}
+
+	return bytes.TrimSpace(buffer[:count]), nil
 }
 
 func parseBlock(text []byte) (counters, error) {

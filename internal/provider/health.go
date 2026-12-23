@@ -11,6 +11,7 @@ import (
 	"math/bits"
 	"slices"
 	"sync"
+	"time"
 )
 
 const (
@@ -33,6 +34,9 @@ const (
 type history struct {
 	mu                sync.Mutex
 	failure           error
+	unsupported       bool
+	misses            int
+	retry             time.Time
 	tests             healthTests
 	timing            timingHistory
 	oneBits, zeroBits uint64
@@ -102,7 +106,7 @@ func (state *history) finishSeries(ctx context.Context, data []byte) error {
 	}
 
 	if !state.mu.TryLock() {
-		return ErrUnavailable
+		return errBusy
 	}
 
 	defer state.mu.Unlock()
