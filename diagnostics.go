@@ -21,6 +21,7 @@ type diagnostics struct {
 	acquired, collected uint64
 	accepted, rejected  int
 	detailed            bool
+	issues              []provider.DiscoveryIssue
 }
 
 type sourceRow struct {
@@ -178,6 +179,14 @@ func (summary *diagnostics) inventory(output io.Writer, err error) {
 					fmt.Fprintf(output, "    Hardware evidence (%s): %s.\n", provider.EvidenceVersion, row.evidence)
 				}
 			}
+		}
+	}
+
+	if summary.detailed && len(summary.issues) > 0 {
+		fmt.Fprintln(output, "Discovery issues")
+
+		for _, issue := range summary.issues {
+			fmt.Fprintf(output, "  %-24s %s\n", issue.Collector, issue.Reason)
 		}
 	}
 

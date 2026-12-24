@@ -472,3 +472,108 @@ func TestAssessmentGaugeWindows(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowLocalBurstMask(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		modes := []bool{false, true}
+
+		for _, gauge := range modes {
+			var (
+				registry     Registry
+				poll         uint64
+				idle         uint64
+				intermittent uint64
+			)
+
+			probe := activity{
+				name:   "interrupts",
+				gauge:  gauge,
+				labels: []string{"irq", "forks", "switches"},
+				read: func() (counters, error) {
+					poll++
+
+					if poll%5 == 0 {
+						intermittent++
+					}
+
+					return counters{poll * poll, idle, intermittent}, nil
+				},
+			}
+
+			source := probe.source()
+
+			source.observe = func(_ context.Context, result *Result) error {
+				values, err := probe.read()
+				if err != nil {
+					return err
+				}
+
+				result.traceAt = time.Now()
+
+				return probe.update(result, values, result.traceAt)
+			}
+
+			sources := []Source{source}
+			assessWindow(t.Context(), &registry, sources)
+
+			idle = 100
+			time.Sleep(time.Hour)
+
+			window := assessWindow(t.Context(), &registry, sources)
+			inactive := &window[3]
+			active := window[4].acceptedOnly()
+			want := "inactive"
+
+			if gauge {
+				want = "constant"
+			}
+
+			if describe(inactive, nil).Channel != want || len(inactive.acceptedOnly().Values) != 0 || len(window[1].acceptedOnly().Values) != 0 {
+				t.Fatal("out-of-window change or diagnostic latency retained", gauge, inactive.Accepted)
+			}
+
+			var (
+				zeros  int
+				events int
+			)
+
+			for _, value := range active.Values {
+				switch value {
+				case 0:
+					zeros++
+				case 1:
+					events++
+				default:
+					t.Fatal("bad intermittent delta", value)
+				}
+			}
+
+			if zeros == 0 || events == 0 {
+				t.Fatal("lost retained intermittent inputs", zeros, events)
+			}
+		}
+	})
+}
+
+func TestBurstResetAndSingleton(t *testing.T) {
+	start := time.Now()
+	probe := activity{labels: []string{"count"}}
+	result := Result{Source: probe.source(), windowStart: start}
+	counts := []uint64{100, 1, 3}
+
+	for index, value := range counts {
+		result.previousPoll = result.traceAt
+		result.traceAt = start.Add(time.Duration(index) * time.Second)
+
+		err := probe.update(&result, counters{value}, result.traceAt)
+		if index < 2 && !errors.Is(err, errBaseline) || index == 2 && err != nil {
+			t.Fatal(index, err)
+		}
+	}
+
+	result.compactChannels()
+
+	if result.Samples != 1 || result.omitted != 15 || len(result.Data) != 25 || result.Data[24] != 0 {
+		t.Fatal("singleton established variation across a reset", result)
+	}
+}

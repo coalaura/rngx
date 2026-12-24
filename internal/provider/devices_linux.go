@@ -14,11 +14,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func appendDevices(sources []Source) []Source {
-	driver := currentDriver()
+func (scan *discovery) appendDevices(sources []Source) []Source {
+	driver, err := readAttribute("/sys/class/misc/hw_random/rng_current")
 	if driver != "" && driver != "none" {
 		sources = append(sources, hardwareSource(driver))
+	} else {
+		if err == nil {
+			err = errDeviceIdle
+		}
+
+		scan.failed("hwrng", "kernel-hwrng", err)
 	}
+
+	var (
+		tpm bool
+		ptp bool
+	)
 
 	for index := range 4 {
 		suffix := strconv.Itoa(index)
@@ -31,18 +42,37 @@ func appendDevices(sources []Source) []Source {
 		}
 
 		if err == nil {
+			tpm = true
 			sources = append(sources, Source{Name: path, Group: "tpm", Kind: Generated, Exclusion: "TPM GetRandom is generated output", Read: tpmRandom(path)})
+		} else if !os.IsNotExist(err) {
+			tpm = true
+			scan.failed("", "tpm", err)
 		}
 
 		path = "/dev/ptp" + suffix
 
 		_, err = os.Stat(path)
 		if err == nil {
+			ptp = true
 			sources = append(sources, Source{Name: path, Group: "clock", Kind: Observation, lanes: clockLanes, observe: hardwareClock(path)})
+		} else if !os.IsNotExist(err) {
+			ptp = true
+			scan.failed("", "clock", err)
 		}
 	}
 
-	return appendSensors(appendGraphics(appendActivity(sources)))
+	if !tpm {
+		scan.failed("", "tpm", os.ErrNotExist)
+	}
+
+	if !ptp {
+		scan.failed("", "clock", os.ErrNotExist)
+	}
+
+	sources = scan.appendActivity(sources)
+	sources = scan.appendGraphics(sources, "/sys/class/drm")
+
+	return scan.discoverSensors(sources, "/sys/class")
 }
 
 func attribute(path string) string {
@@ -101,25 +131,16 @@ func hardwareSource(driver string) Source {
 	case driver == "stm32-rng" && (runtime.GOARCH == "arm" || runtime.GOARCH == "arm64") && exclusiveDriver(driver):
 		// Linux stm32-rng returns the SoC RNG data register. Require a
 		// platform binding as well as an exact name, never a substring.
-		binding := "/sys/bus/platform/drivers/stm32-rng"
-
-		entries := directory(binding)
-		_, hypervisor := os.Stat("/sys/firmware/devicetree/base/hypervisor")
-
-		if os.IsNotExist(hypervisor) {
-			for _, entry := range entries {
-				_, err := os.Readlink(binding + "/" + entry)
-				if strings.HasSuffix(entry, ".rng") && err == nil {
-					source.Kind = Physical
-					source.Origin = SoCSeed
-					source.Group = "soc-rng"
-				}
-			}
+		source.Exclusion = linuxHost(os.DirFS("/"), true)
+		if source.Exclusion == "" && stm32Bound() {
+			source.Kind = Physical
+			source.Origin = SoCSeed
+			source.Group = "soc-rng"
 		}
 	}
 
 	physical := source.Kind == Physical
-	if !physical {
+	if !physical && source.Exclusion == "" {
 		source.Exclusion = "unqualified hardware RNG driver or binding"
 
 		if driver == "" || driver == "none" {
@@ -128,7 +149,7 @@ func hardwareSource(driver string) Source {
 	}
 
 	valid := func() bool {
-		return currentDriver() == driver && (!physical || exclusiveDriver(driver))
+		return currentDriver() == driver && (!physical || exclusiveDriver(driver) && stm32Bound())
 	}
 
 	source.Read = func(ctx context.Context, batch *Batch) error {
@@ -149,6 +170,40 @@ func hardwareSource(driver string) Source {
 	}
 
 	return source
+}
+
+func stm32Bound() bool {
+	binding := "/sys/bus/platform/drivers/stm32-rng"
+
+	for _, entry := range directory(binding) {
+		if !strings.HasSuffix(entry, ".rng") {
+			continue
+		}
+
+		path := binding + "/" + entry
+		_, err := os.Readlink(path)
+
+		if err == nil && stm32Compatible(attribute(path+"/of_node/compatible")) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func stm32Compatible(value string) bool {
+	if !strings.HasSuffix(value, "\x00") {
+		return false
+	}
+
+	for entry := range strings.SplitSeq(value, "\x00") {
+		switch entry {
+		case "st,stm32-rng", "st,stm32mp13-rng", "st,stm32mp25-rng":
+			return true
+		}
+	}
+
+	return false
 }
 
 func openDevice(path, identity string, flags int) (*os.File, error) {

@@ -218,6 +218,14 @@ func (probe *activity) updateAt(result *Result, current counters, polled, now ti
 
 	reset := probe.last.IsZero()
 
+	// A cached snapshot may predate the window, and its provider clock
+	// need not share an epoch with the completion clock.
+	if !result.windowStart.IsZero() {
+		elapsed := result.traceAt.Sub(result.windowStart)
+
+		reset = reset || result.previousPoll.Before(result.windowStart) || !result.traceAt.After(result.previousPoll) || now.Sub(previous) > elapsed
+	}
+
 	probe.last = polled
 	probe.prior = current
 	probe.measured = now

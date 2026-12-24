@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -74,7 +75,7 @@ func (probe *sensor) read(result *Result) error {
 
 	value, err := strconv.ParseInt(text, 10, 64)
 	if err != nil {
-		return errors.New("invalid sensor value")
+		return errMeasurement
 	}
 
 	// Retain only an equality check across calls, not the reading.
@@ -93,8 +94,11 @@ func (probe *sensor) read(result *Result) error {
 	previous := probe.last
 	probe.last = end
 
-	if previous.IsZero() {
-		probe.minimum = probe.interval
+	if previous.IsZero() || previous.Before(result.windowStart) {
+		if previous.IsZero() {
+			probe.minimum = probe.interval
+		}
+
 		probe.changed = end
 		probe.digest = digest
 
@@ -119,21 +123,27 @@ func (probe *sensor) read(result *Result) error {
 }
 
 func directory(path string) []string {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-
-	defer file.Close()
-
-	names, _ := file.Readdirnames(256)
-	slices.Sort(names)
+	names, _ := directoryNames(path)
 
 	return names
 }
 
-func appendSensors(sources []Source) []Source {
-	return discoverSensors(sources, "/sys/class")
+func directoryNames(path string) ([]string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+
+	defer file.Close()
+
+	names, err := file.Readdirnames(256)
+	slices.Sort(names)
+
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+
+	return names, err
 }
 
 func backingDevice(path string) string {
@@ -219,22 +229,34 @@ func addCandidate(family []candidate, path, name, group string, interval time.Du
 	return slices.Insert(family, index, item)
 }
 
-func discoverSensors(sources []Source, root string) []Source {
+func (scan *discovery) discoverSensors(sources []Source, root string) []Source {
 	// Round-robin across families so many temperature probes cannot
 	// crowd out energy counters, fans or battery measurements.
 	families := make(map[string][]candidate, len(sensorFamilies))
 	classes := []string{"powercap", "power_supply", "thermal", "hwmon"}
 	devices := make(map[string]sensorDevice)
 	seen := make(map[attributeID]bool, maxSensors)
+	before := len(scan.issues)
 
 	for _, class := range classes {
 		base := filepath.Join(root, class)
 
-		for _, device := range directory(base) {
+		names, err := directoryNames(base)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				scan.failed("", "telemetry:", err)
+			}
+
+			continue
+		}
+
+		for _, device := range names {
 			path := filepath.Join(base, device)
 
 			canonical, err := filepath.EvalSymlinks(path)
 			if err != nil {
+				scan.failed("", "telemetry:", err)
+
 				continue
 			}
 
@@ -260,7 +282,14 @@ func discoverSensors(sources []Source, root string) []Source {
 			interval, _ := strconv.ParseUint(attribute(path+"/update_interval"), 10, 32)
 			delay := max(time.Duration(interval)*time.Millisecond, time.Millisecond)
 
-			for _, name := range directory(path) {
+			attributes, err := directoryNames(path)
+			if err != nil {
+				scan.failed("", "telemetry:", err)
+
+				continue
+			}
+
+			for _, name := range attributes {
 				family := sensorFamily(name)
 				if !slices.Contains(sensorFamilies, family) {
 					continue
@@ -283,6 +312,10 @@ func discoverSensors(sources []Source, root string) []Source {
 				families[family] = addCandidate(families[family], path, name, group, delay)
 			}
 		}
+	}
+
+	if len(families) == 0 && len(scan.issues) == before {
+		scan.failed("", "telemetry:", os.ErrNotExist)
 	}
 
 	limit := len(sources) + maxSensors

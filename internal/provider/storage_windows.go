@@ -103,7 +103,7 @@ func (query *diskQuery) collect() error {
 
 	status, _, _ := syscall.SyscallN(openQuery.Addr(), 0, 0, uintptr(unsafe.Pointer(&handle)))
 	if status != 0 {
-		return ErrUnavailable
+		return pdhFailure(uint32(status))
 	}
 
 	defer syscall.SyscallN(closeQuery.Addr(), handle)
@@ -116,13 +116,13 @@ func (query *diskQuery) collect() error {
 
 		status, _, _ = syscall.SyscallN(addCounter.Addr(), handle, uintptr(unsafe.Pointer(path)), 0, uintptr(unsafe.Pointer(&fields[index])))
 		if status != 0 {
-			return ErrUnavailable
+			return pdhFailure(uint32(status))
 		}
 	}
 
 	status, _, _ = syscall.SyscallN(collectQuery.Addr(), handle)
 	if status != 0 {
-		return ErrUnavailable
+		return pdhFailure(uint32(status))
 	}
 
 	clear(query.samples[:])
@@ -132,10 +132,14 @@ func (query *diskQuery) collect() error {
 		var count uint32
 
 		size := uint32(unsafe.Sizeof(query.buffer))
-		status, _, _ = syscall.SyscallN(rawArray.Addr(), field, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&query.buffer)))
 
-		if status != 0 || uintptr(size) > unsafe.Sizeof(query.buffer) || uintptr(count) > uintptr(size)/unsafe.Sizeof(rawDiskItem{}) {
-			return ErrUnavailable
+		status, _, _ = syscall.SyscallN(rawArray.Addr(), field, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)), uintptr(unsafe.Pointer(&query.buffer)))
+		if status != 0 {
+			return pdhFailure(uint32(status))
+		}
+
+		if uintptr(size) > unsafe.Sizeof(query.buffer) || uintptr(count) > uintptr(size)/unsafe.Sizeof(rawDiskItem{}) {
+			return errMeasurement
 		}
 
 		items := unsafe.Slice((*rawDiskItem)(unsafe.Pointer(&query.buffer)), count)
@@ -188,8 +192,10 @@ func (query *diskQuery) record(number uint32, lane int, value uint64, stamp wind
 	}
 }
 
-func appendWindowsDisks(sources []Source) []Source {
+func (scan *discovery) appendWindowsDisks(sources []Source) []Source {
 	if openQuery.Find() != nil || addCounter.Find() != nil || collectQuery.Find() != nil || rawArray.Find() != nil || closeQuery.Find() != nil {
+		scan.failed("", "storage", errAPI)
+
 		return sources
 	}
 
@@ -197,11 +203,14 @@ func appendWindowsDisks(sources []Source) []Source {
 
 	err := query.collect()
 	if err != nil {
+		scan.failed("", "storage", err)
+
 		return sources
 	}
 
 	query.completed = measurementNow()
 	query.last = time.Now()
+	before := len(sources)
 
 	for _, sample := range query.samples {
 		if sample.lanes != 15 {
@@ -226,7 +235,26 @@ func appendWindowsDisks(sources []Source) []Source {
 		sources = append(sources, probe.source())
 	}
 
+	if len(sources) == before {
+		scan.failed("", "storage", errMeasurement)
+	}
+
 	return sources
+}
+
+func pdhFailure(status uint32) error {
+	switch status {
+	case 0xc0000bdb: // PDH_ACCESS_DENIED
+		return windows.ERROR_ACCESS_DENIED
+	case 0x800007d1, 0x800007d5: // no instance or no data
+		return errDeviceIdle
+	case 0xc0000bb8, 0xc0000bb9: // missing object or counter
+		return errAPI
+	case 0xc0000bba, 0xc0000bc6:
+		return errMeasurement
+	default:
+		return errInitialization
+	}
 }
 
 // PhysicalDisk instances start with the drive number, optionally followed

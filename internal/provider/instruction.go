@@ -5,6 +5,7 @@ package provider
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"runtime"
 )
 
@@ -13,7 +14,7 @@ const instructionAttempts = 1024
 func instruction(supported bool, read func() (uint64, bool)) func(context.Context, *Batch) error {
 	return func(ctx context.Context, batch *Batch) error {
 		if !supported {
-			return ErrUnavailable
+			return errors.ErrUnsupported
 		}
 
 		for index := range len(batch) / 8 {

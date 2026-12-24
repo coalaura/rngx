@@ -27,30 +27,41 @@ const (
 // Only these summaries cross the report boundary. No free-form labels,
 // device paths, error strings, sample sequences or acquisition timestamps.
 type assessmentReport struct {
-	Schema          string          `json:"schema"`
-	Target          string          `json:"target"`
-	Go              string          `json:"go"`
-	Revision        string          `json:"revision,omitempty"`
-	Timer           string          `json:"timer"`
-	Evidence        string          `json:"registry"`
-	Starts          int             `json:"starts"`
-	Windows         int             `json:"windows_per_start"`
-	Floor           int             `json:"comparison_floor"`
-	HardwareBytes   int             `json:"hardware_bytes_per_window"`
-	HardwareBin     time.Duration   `json:"hardware_bin_ns"`
-	SharedBin       time.Duration   `json:"shared_bin_ns"`
-	SensorLimit     int             `json:"sensor_sample_limit"`
-	SensorBudget    time.Duration   `json:"window_ns"`
-	Extension       time.Duration   `json:"sensor_extension_ns"`
-	SnapshotBudget  time.Duration   `json:"snapshot_window_ns,omitempty"`
-	Spacing         time.Duration   `json:"hardware_spacing_ns"`
-	ActivitySpacing time.Duration   `json:"activity_spacing_ns"`
-	TimingRounds    int             `json:"timing_rounds"`
-	ActivityRounds  int             `json:"activity_rounds"`
-	Collectors      []acquisition   `json:"collectors"`
-	Trials          []summary       `json:"trials"`
-	Relationships   []*relationship `json:"within_window_centered_dependencies"`
-	OmittedPairs    int             `json:"untracked_pair_windows"`
+	Schema          string           `json:"schema"`
+	Target          string           `json:"target"`
+	Go              string           `json:"go"`
+	Revision        string           `json:"revision,omitempty"`
+	Timer           string           `json:"timer"`
+	Evidence        string           `json:"registry"`
+	Starts          int              `json:"starts"`
+	Windows         int              `json:"windows_per_start"`
+	Floor           int              `json:"comparison_floor"`
+	HardwareBytes   int              `json:"hardware_bytes_per_window"`
+	HardwareBin     time.Duration    `json:"hardware_bin_ns"`
+	SharedBin       time.Duration    `json:"shared_bin_ns"`
+	SensorLimit     int              `json:"sensor_sample_limit"`
+	SensorBudget    time.Duration    `json:"window_ns"`
+	Extension       time.Duration    `json:"sensor_extension_ns"`
+	SnapshotBudget  time.Duration    `json:"snapshot_window_ns,omitempty"`
+	Spacing         time.Duration    `json:"hardware_spacing_ns"`
+	ActivitySpacing time.Duration    `json:"activity_spacing_ns"`
+	TimingRounds    int              `json:"timing_rounds"`
+	ActivityRounds  int              `json:"activity_rounds"`
+	Discovery       []startDiscovery `json:"discovery_issues,omitempty"`
+	Collectors      []acquisition    `json:"collectors"`
+	Trials          []summary        `json:"trials"`
+	Relationships   []*relationship  `json:"within_window_centered_dependencies"`
+	OmittedPairs    int              `json:"untracked_pair_windows"`
+}
+
+type startDiscovery struct {
+	Start  int              `json:"start"`
+	Issues []DiscoveryIssue `json:"issues"`
+}
+
+type childCapture struct {
+	Windows [][]rawSeries
+	Issues  []DiscoveryIssue
 }
 
 type acquisition struct {
@@ -109,6 +120,7 @@ type summary struct {
 	Agreement       float64       `json:"peak_match"`
 	Prediction      *float64      `json:"online_transition_hit_rate"`
 	Restart         comparison    `json:"previous_start"`
+	AlignedRaw      *comparison   `json:"previous_start_aligned,omitempty"`
 	RestartRate     *comparison   `json:"previous_start_rate_per_second,omitempty"`
 	AcceptedRestart comparison    `json:"accepted_previous_start"`
 	Channel         string        `json:"channel_state,omitempty"`
@@ -143,6 +155,8 @@ type comparison struct {
 	SharedDevice   bool          `json:"shared_device,omitempty"`
 	SharedTimer    bool          `json:"shared_timer_possible,omitempty"`
 	SharedWorkload bool          `json:"shared_workload_possible,omitempty"`
+	PagingIO       bool          `json:"paging_io_workload_possible,omitempty"`
+	SharedBacking  bool          `json:"shared_block_stack,omitempty"`
 	Overlap        bool          `json:"overlapping_counters,omitempty"`
 	DisplayPair    bool          `json:"display_sequence_timestamp,omitempty"`
 	Bin            time.Duration `json:"bin_ns,omitempty"`
@@ -341,6 +355,8 @@ func (row *dependencies) include(trial, peer *rawSeries, name string, width time
 			SharedDevice:   trial.Device != "" && trial.Device == peer.Device,
 			SharedTimer:    timerDerived(trial) && timerDerived(peer),
 			SharedWorkload: sharedWorkload(trial, peer),
+			PagingIO:       pagingIO(trial, peer),
+			SharedBacking:  trial.Backing != "" && trial.Backing == peer.Backing,
 			Overlap:        counterOverlap(trial, peer),
 			DisplayPair:    displayPair(trial, peer),
 			Bin:            width,
@@ -389,7 +405,7 @@ func timerDerived(trial *rawSeries) bool {
 		switch {
 		case trial.Group == "pressure", strings.HasPrefix(trial.Base, "display:"):
 			return true
-		case strings.HasSuffix(trial.Name, "/service-ns"), strings.HasSuffix(trial.Name, "/service-100ns"), strings.HasSuffix(trial.Name, "-ms"):
+		case strings.HasSuffix(trial.Name, "/service-ns"), strings.HasSuffix(trial.Name, "-100ns"), strings.HasSuffix(trial.Name, "-ms"), strings.HasSuffix(trial.Name, "/residency-us"):
 			return true
 		}
 	}
@@ -455,15 +471,7 @@ func (trial *rawSeries) restartRate(previous *rawSeries) *comparison {
 		return nil
 	}
 
-	pair := comparison{Method: trial.comparisonMethod(), Bin: sharedBin}
-
-	score := math.NaN()
-
-	if previous != nil && previous.activityCounter() {
-		score, pair.Count = alignedCorrelation(previous, trial, pair.Bin)
-	}
-
-	pair.measure(score)
+	pair := trial.alignedRestart(previous)
 
 	return &pair
 }
@@ -637,7 +645,7 @@ func publicName(trial *rawSeries, aliases *Aliases) string {
 
 // A private, size-limited pipe carries the prefixes needed for restart
 // comparisons. Never put child output in a test log, even on failure.
-func coldStart(t *testing.T) [][]rawSeries {
+func coldStart(t *testing.T) childCapture {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second+assessmentWindows*max(sensorBudget+sensorExtension, snapshotBudget))
@@ -656,21 +664,21 @@ func coldStart(t *testing.T) [][]rawSeries {
 		t.Fatal(err)
 	}
 
-	var windows [][]rawSeries
+	var captured childCapture
 
 	decoder := gob.NewDecoder(io.LimitReader(pipe, maxTrialBytes))
 
-	err = decoder.Decode(&windows)
+	err = decoder.Decode(&captured)
 	if err != nil {
 		cancel()
 	}
 
 	waitErr := child.Wait()
-	if err != nil || waitErr != nil || len(windows) != assessmentWindows {
+	if err != nil || waitErr != nil || len(captured.Windows) != assessmentWindows {
 		t.Fatalf("assessment child failed or exceeded budget: %v", waitErr)
 	}
 
-	return windows
+	return captured
 }
 
 func captureChild(t *testing.T) {
@@ -679,7 +687,7 @@ func captureChild(t *testing.T) {
 		t.Fatal("expected private assessment pipe")
 	}
 
-	sources := DiscoverContext(t.Context())
+	sources, issues := DiscoverWithDiagnostics(t.Context())
 	registry := assessmentRegistry(sources)
 	windows := make([][]rawSeries, assessmentWindows)
 
@@ -687,7 +695,7 @@ func captureChild(t *testing.T) {
 		windows[index] = captureWindow(t.Context(), registry, sources, collectionTimeout, sensorExtension, measurementNow)
 	}
 
-	err = gob.NewEncoder(os.Stdout).Encode(windows)
+	err = gob.NewEncoder(os.Stdout).Encode(childCapture{Windows: windows, Issues: issues})
 	if err != nil {
 		t.Fatal("assessment transport failed")
 	}
@@ -742,9 +750,12 @@ func TestRawCollectors(t *testing.T) {
 	previous := make([]map[string]restartSeries, assessmentWindows)
 
 	for restart := range assessmentStarts {
-		windows := coldStart(t)
+		captured := coldStart(t)
+		if len(captured.Issues) > 0 {
+			report.Discovery = append(report.Discovery, startDiscovery{Start: restart + 1, Issues: captured.Issues})
+		}
 
-		for window, series := range windows {
+		for window, series := range captured.Windows {
 			current := make(map[string]restartSeries, len(series))
 			seen := make(map[string]bool, len(series))
 			accepted := make([]rawSeries, len(series))
@@ -779,6 +790,11 @@ func TestRawCollectors(t *testing.T) {
 				}
 
 				row := describe(trial, prefix)
+
+				if trial.Schedule == "timing" {
+					row.AlignedRaw = new(trial.alignedRestart(prior.raw))
+				}
+
 				row.RestartRate = trial.restartRate(prior.raw)
 				row.AcceptedRestart = accepted[index].alignedRestart(prior.accepted)
 				row.AcceptedSamples = len(accepted[index].Values)

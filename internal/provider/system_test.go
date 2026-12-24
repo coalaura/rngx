@@ -241,7 +241,7 @@ func TestSystemCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	sources := appendSystem(nil)
+	sources := new(discovery).appendSystem(nil)
 
 	for _, source := range sources {
 		var result Result
@@ -284,7 +284,7 @@ func TestSystemBursts(t *testing.T) {
 }
 
 func BenchmarkRawSystem(b *testing.B) {
-	benchmarkSystem(b, appendSystem(nil))
+	benchmarkSystem(b, new(discovery).appendSystem(nil))
 }
 
 func benchmarkSystem(b *testing.B, sources []Source) {

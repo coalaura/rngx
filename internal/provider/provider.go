@@ -67,6 +67,8 @@ type Result struct {
 	// Optional synchronous diagnostic tap. The record is borrowed.
 	trace               func(int64, []byte)
 	traceAt             time.Time // Acquisition time for observations decoded in batches.
+	windowStart         time.Time // Optional lower bound for both endpoints of a change.
+	previousPoll        time.Time // Last traced completion in this window.
 	acquisitionInterval time.Duration
 	tracePoll           func(end time.Time, latency time.Duration, current, delta counters, reset bool)
 	traceAccepted       []*uint8
@@ -126,6 +128,7 @@ var (
 	workers             = make(chan struct{}, maxWorkers)
 	discoverOnce        sync.Once
 	discovered          []Source
+	discoveryIssues     []DiscoveryIssue
 	discoveryDone       = make(chan struct{})
 )
 
@@ -148,30 +151,9 @@ func Discover() []Source {
 }
 
 func DiscoverContext(ctx context.Context) []Source {
-	discoverOnce.Do(func() {
-		go func() {
-			discovered = discover()
-			close(discoveryDone)
-		}()
-	})
+	sources, _ := DiscoverWithDiagnostics(ctx)
 
-	select {
-	case <-discoveryDone:
-		return append([]Source(nil), discovered...)
-	case <-ctx.Done():
-	case <-time.After(collectionTimeout):
-	}
-
-	return appendCPU(nil)
-}
-
-func discover() []Source {
-	sources := make([]Source, 0, maxWorkers+maxSensors)
-	sources = appendCPU(sources)
-	sources = appendTiming(sources)
-	sources = appendSystem(sources)
-
-	return appendDevices(sources)
+	return sources
 }
 
 func Clear(results []Result) {
@@ -511,7 +493,7 @@ func (result *Result) compactChannels() {
 		period := result.Source.burst != nil && result.Source.burst.display && lane%2 == 1
 		first := binary.LittleEndian.Uint64(data[offset:])
 
-		if !period && result.Samples == 1 && first != 0 {
+		if prefix == 0 && result.Samples == 1 && first != 0 {
 			mask |= 1 << lane
 		}
 

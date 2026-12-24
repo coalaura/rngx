@@ -72,7 +72,48 @@ func TestDWMLayout(t *testing.T) {
 	}
 }
 
+func TestDWMDiscovery(t *testing.T) {
+	if !errors.Is(dwmStatus(0x80070005), windows.ERROR_ACCESS_DENIED) || !errors.Is(dwmStatus(0x80263001), errDeviceIdle) || dwmStatus(1) == nil || dwmStatus(0) != nil {
+		t.Fatal("invalid HRESULT handling")
+	}
+
+	var data [292]byte
+
+	binary.LittleEndian.PutUint32(data[:], 292)
+	binary.LittleEndian.PutUint64(data[28:], 1000)
+	binary.LittleEndian.PutUint64(data[36:], 1<<34)
+
+	var scan discovery
+
+	sources := scan.appendComposition(nil, func() (counters, error) {
+		return dwmValues(data[:], 1000, 100)
+	})
+
+	if len(sources) != 1 || len(sources[0].burst.labels) != 2 {
+		t.Fatal("lost refresh-only timing")
+	}
+
+	binary.LittleEndian.PutUint64(data[48:], 990)
+	binary.LittleEndian.PutUint64(data[56:], 17)
+
+	values, err := sources[0].burst.read()
+	if err != nil || values != (counters{1 << 34, 1000}) {
+		t.Fatal("changed selected pairs", values, err)
+	}
+
+	binary.LittleEndian.PutUint64(data[28:], 1001)
+
+	_, err = dwmValues(data[:], 1000, 100)
+	if !errors.Is(err, errMeasurement) {
+		t.Fatal("accepted future timestamp")
+	}
+}
+
 func TestPhysicalDiskInstances(t *testing.T) {
+	if Rejection(pdhFailure(0xc0000bdb)) != "permission denied" || !errors.Is(pdhFailure(0xc0000bb9), errAPI) || !errors.Is(pdhFailure(0x800007d5), errDeviceIdle) {
+		t.Fatal("lost PDH failure category")
+	}
+
 	names := []string{"_Total", "C:", "0#1", "3X", ""}
 
 	for _, name := range names {

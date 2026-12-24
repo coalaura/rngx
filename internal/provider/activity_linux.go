@@ -15,24 +15,24 @@ import (
 
 const networkRoot = "/sys/class/net"
 
-func appendActivity(sources []Source) []Source {
-	for _, probe := range activityDevices() {
+func (scan *discovery) appendActivity(sources []Source) []Source {
+	for _, probe := range scan.activityDevices() {
 		sources = append(sources, probe.source())
 	}
 
 	return appendReadLatency(sources)
 }
 
-func activityDevices() []*activity {
+func (scan *discovery) activityDevices() []*activity {
 	probes := make([]*activity, 0, 2*maxActivityDevices)
-	probes = discoverActivity(probes, "/sys/block", false)
+	probes = scan.discoverActivity(probes, "/sys/block", false)
 
-	return discoverActivity(probes, networkRoot, true)
+	return scan.discoverActivity(probes, networkRoot, true)
 }
 
 // Keep a single dependency group per family. Even separate controllers,
 // paths, NICs and guest devices can share backing storage or traffic.
-func discoverActivity(probes []*activity, root string, network bool) []*activity {
+func (scan *discovery) discoverActivity(probes []*activity, root string, network bool) []*activity {
 	group := "storage"
 	identity := "/dev"
 	method := "block completions and service ms, change intervals ns"
@@ -43,7 +43,12 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 		method = "rx/tx packets and bytes, change intervals ns"
 	}
 
-	names := directory(root)
+	names, err := directoryNames(root)
+	if err != nil {
+		scan.failed("", group, err)
+
+		return probes
+	}
 
 	if network {
 		names = networkOrder(root, names)
@@ -55,11 +60,18 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 
 	limit := len(probes) + maxActivityDevices
 	initial := len(probes)
+	before := len(scan.issues)
 
 	for _, name := range names {
 		path := root + "/" + name
 
-		key := attribute(path + identity)
+		key, err := readAttribute(path + identity)
+		if err != nil {
+			scan.failed("", group, err)
+
+			continue
+		}
+
 		if key == "" || network && seen[key] {
 			continue
 		}
@@ -120,8 +132,10 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 			continue
 		}
 
-		_, err := probe.read()
+		_, err = probe.read()
 		if err != nil && !errors.Is(err, ErrInactive) {
+			scan.failed("", group, err)
+
 			continue
 		}
 
@@ -142,6 +156,10 @@ func discoverActivity(probes []*activity, root string, network bool) []*activity
 
 	if !network {
 		disks.resolve(root, names)
+	}
+
+	if len(probes) == initial && before == len(scan.issues) {
+		scan.failed("", group, errDeviceIdle)
 	}
 
 	return probes

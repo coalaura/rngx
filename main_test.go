@@ -15,6 +15,27 @@ import (
 	"github.com/coalaura/rngx/internal/provider"
 )
 
+func TestDiscoveryVerbosity(t *testing.T) {
+	var (
+		summary diagnostics
+		output  bytes.Buffer
+	)
+
+	summary.issues = []provider.DiscoveryIssue{{Collector: "display", Reason: "inactive device"}}
+	summary.inventory(&output, nil)
+
+	if strings.Contains(output.String(), "inactive device") {
+		t.Fatal("unexpected discovery detail")
+	}
+
+	summary.detailed = true
+	summary.inventory(&output, nil)
+
+	if !strings.Contains(output.String(), "inactive device") || !strings.Contains(output.String(), "display") {
+		t.Fatal("missing discovery detail")
+	}
+}
+
 func TestDiagnostics(t *testing.T) {
 	flag := os.Getenv("rngx_DIAGNOSTIC_CHILD")
 	if flag != "" {

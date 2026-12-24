@@ -48,11 +48,11 @@ var (
 //go:uintptrescapes
 func callDarwin(fn, first, second, third, fourth, fifth, sixth uintptr) (uintptr, uintptr, syscall.Errno)
 
-func appendMachMemory(sources []Source) []Source {
-	sources = appendProbe(sources, machProbe("memory-pages", true, []string{"free", "active", "inactive", "wired"}))
-	sources = appendProbe(sources, machProbe("memory-paging", false, []string{"pageins", "pageouts", "reactivated", "purged"}))
+func (scan *discovery) appendMachMemory(sources []Source) []Source {
+	sources = scan.appendProbe(sources, machProbe("memory-pages", true, []string{"free", "active", "inactive", "wired"}))
+	sources = scan.appendProbe(sources, machProbe("memory-paging", false, []string{"pageins", "pageouts", "reactivated", "purged"}))
 
-	return appendProbe(sources, machProbe("memory-compression", false, []string{"compressed", "decompressed", "swapins", "swapouts"}))
+	return scan.appendProbe(sources, machProbe("memory-compression", false, []string{"compressed", "decompressed", "swapins", "swapouts"}))
 }
 
 func machProbe(name string, gauge bool, labels []string) *activity {
@@ -90,13 +90,17 @@ func machProbe(name string, gauge bool, labels []string) *activity {
 	}
 }
 
-func appendDarwinLinks(sources []Source) []Source {
+func (scan *discovery) appendDarwinLinks(sources []Source) []Source {
 	buffer := make([]byte, 128<<10)
 
 	links, err := routeStatistics(buffer, 0)
 	if err != nil {
+		scan.failed("", "network", err)
+
 		return sources
 	}
+
+	before := len(sources)
 
 	for _, link := range links {
 		if link.index == 0 {
@@ -124,6 +128,10 @@ func appendDarwinLinks(sources []Source) []Source {
 		}
 
 		sources = append(sources, probe.source())
+	}
+
+	if len(sources) == before {
+		scan.failed("", "network", errDeviceIdle)
 	}
 
 	return sources

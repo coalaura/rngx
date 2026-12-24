@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -34,13 +35,31 @@ type crtcSequence struct {
 	stamp    int64
 }
 
-func appendGraphics(sources []Source) []Source {
+func (scan *discovery) appendGraphics(sources []Source, base string) []Source {
+	names, err := directoryNames(base)
+	if err != nil {
+		scan.failed("gpu:", "graphics", err)
+		scan.failed("display:", "graphics", err)
+
+		return sources
+	}
+
 	seen := make(map[string]bool, maxActivityDevices)
 
-	for _, name := range directory("/sys/class/drm") {
-		number, ok := strings.CutPrefix(name, "card")
-		if !ok {
-			continue
+	var (
+		cards int
+		nodes int
+	)
+
+	// Sorted card nodes take precedence. Render-only devices can still
+	// expose a passive busy gauge without a KMS device.
+	for _, name := range names {
+		number, card := strings.CutPrefix(name, "card")
+		if !card {
+			number = strings.TrimPrefix(name, "renderD")
+			if number == name {
+				continue
+			}
 		}
 
 		_, err := strconv.ParseUint(number, 10, 16)
@@ -48,17 +67,37 @@ func appendGraphics(sources []Source) []Source {
 			continue
 		}
 
-		root := "/sys/class/drm/" + name
+		nodes++
+
+		if card {
+			cards++
+		}
+
+		root := base + "/" + name
 
 		device, err := filepath.EvalSymlinks(root + "/device")
-		if err != nil || seen[device] || !gpuAwake(device) {
+		if err == nil && seen[device] {
+			continue
+		}
+
+		if err == nil {
+			err = gpuReady(device)
+		}
+
+		if err != nil {
+			scan.failed("gpu:", "graphics", err)
+
+			if card {
+				scan.failed("display:", "graphics", err)
+			}
+
 			continue
 		}
 
 		seen[device] = true
 		key := "telemetry:" + device
 
-		sources = appendProbe(sources, &activity{
+		probe := &activity{
 			name:    "gpu:" + name,
 			group:   "graphics",
 			device:  key,
@@ -67,22 +106,65 @@ func appendGraphics(sources []Source) []Source {
 			minimum: 10 * time.Millisecond,
 			labels:  []string{"busy-percent"},
 			read:    gpuReader(device),
+		}
+
+		err = initializeGraphics(func() error {
+			_, failure := probe.read()
+
+			return failure
 		})
 
-		sources = appendDisplay(sources, root, name, device, key)
+		if err != nil {
+			scan.failed(probe.name, probe.group, err)
+		} else {
+			sources = append(sources, probe.source())
+		}
+
+		if card {
+			var display *activity
+
+			err = initializeGraphics(func() error {
+				var failure error
+
+				display, failure = displayProbe(root, name, device, key)
+
+				return failure
+			})
+
+			if err != nil {
+				scan.failed("display:", "graphics", err)
+			} else {
+				sources = append(sources, display.source())
+			}
+		}
 
 		if len(seen) == maxActivityDevices {
 			break
 		}
 	}
 
+	if nodes == 0 {
+		scan.failed("gpu:", "graphics", errors.ErrUnsupported)
+	}
+
+	if cards == 0 {
+		scan.failed("display:", "graphics", errors.ErrUnsupported)
+	}
+
 	return sources
 }
 
-func gpuAwake(device string) bool {
-	state := attribute(device + "/power/runtime_status")
+func gpuReady(device string) error {
+	state, err := readAttribute(device + "/power/runtime_status")
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 
-	return state == "" || state == "active" || state == "unsupported"
+	if err == nil && state != "active" && state != "unsupported" {
+		return errDeviceIdle
+	}
+
+	return nil
 }
 
 func gpuReader(device string) func() (counters, error) {
@@ -91,8 +173,9 @@ func gpuReader(device string) func() (counters, error) {
 	var buffer [32]byte
 
 	return func() (counters, error) {
-		if !gpuAwake(device) {
-			return counters{}, ErrUnavailable
+		err := gpuReady(device)
+		if err != nil {
+			return counters{}, err
 		}
 
 		text, err := readStat(path, buffer[:])
@@ -102,23 +185,28 @@ func gpuReader(device string) func() (counters, error) {
 
 		value, err := strconv.ParseUint(string(text), 10, 8)
 		if err != nil || value > 100 {
-			return counters{}, ErrUnavailable
+			return counters{}, errMeasurement
 		}
 
 		return counters{value}, nil
 	}
 }
 
-func appendDisplay(sources []Source, root, name, device, key string) []Source {
+func displayProbe(root, name, device, key string) (*activity, error) {
 	if unsafe.Sizeof(cardResources{}) != 64 {
-		return sources
+		return nil, errAPI
+	}
+
+	err := gpuReady(device)
+	if err != nil {
+		return nil, err
 	}
 
 	path := "/dev/dri/" + name
 
 	file, err := openDevice(path, root, os.O_RDONLY)
 	if err != nil {
-		return sources
+		return nil, err
 	}
 
 	defer file.Close()
@@ -128,15 +216,25 @@ func appendDisplay(sources []Source, root, name, device, key string) []Source {
 	resources := cardResources{ids: &ids[0], count: uint32(len(ids))}
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, file.Fd(), drmResources, uintptr(unsafe.Pointer(&resources)))
 
-	if errno != 0 || resources.count > uint32(len(ids)) {
-		return sources
+	if errno != 0 {
+		return nil, errno
 	}
+
+	if resources.count > uint32(len(ids)) {
+		return nil, errMeasurement
+	}
+
+	failure := errDeviceIdle
 
 	// Cloned outputs can share scanout and the vblank clock. Select one
 	// active CRTC per GPU; GET_SEQUENCE never queues or waits for a flip.
 	for _, id := range ids[:resources.count] {
 		_, err := scanout(file.Fd(), id)
 		if err != nil {
+			if !errors.Is(err, errDeviceIdle) {
+				failure = err
+			}
+
 			continue
 		}
 
@@ -149,8 +247,9 @@ func appendDisplay(sources []Source, root, name, device, key string) []Source {
 			labels:  []string{"refreshes", "vblank-ns"},
 			display: true,
 			read: func() (counters, error) {
-				if !gpuAwake(device) {
-					return counters{}, ErrUnavailable
+				err := gpuReady(device)
+				if err != nil {
+					return counters{}, err
 				}
 
 				file, err := openDevice(path, root, os.O_RDONLY)
@@ -164,10 +263,10 @@ func appendDisplay(sources []Source, root, name, device, key string) []Source {
 			},
 		}
 
-		return append(sources, probe.source())
+		return probe, nil
 	}
 
-	return sources
+	return nil, failure
 }
 
 func scanout(fd uintptr, id uint32) (counters, error) {
@@ -187,8 +286,12 @@ func scanout(fd uintptr, id uint32) (counters, error) {
 }
 
 func scanoutValues(point crtcSequence, id uint32, now int64) (counters, error) {
+	if point.active == 0 {
+		return counters{}, errDeviceIdle
+	}
+
 	if id == 0 || point.id != id || point.active != 1 || point.stamp <= 0 || now < point.stamp || now-point.stamp > int64(time.Second) {
-		return counters{}, ErrUnavailable
+		return counters{}, errMeasurement
 	}
 
 	return counters{point.sequence, uint64(point.stamp)}, nil

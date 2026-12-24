@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"syscall"
 	"unsafe"
 
@@ -21,14 +22,18 @@ var (
 	crossTimestamp      = ipHelper.NewProc("CaptureInterfaceHardwareCrossTimestamp")
 )
 
-func appendNICClock(sources []Source, key string, luid uint64) []Source {
+func (scan *discovery) appendNICClock(sources []Source, key string, luid uint64) []Source {
 	// Earlier versions used a different, system-reserved ABI.
 	if windows.RtlGetVersion().BuildNumber < 20348 || frequency <= 0 || supportedTimestamps.Find() != nil || crossTimestamp.Find() != nil {
+		scan.failed("nic-clock:", "clock", errAPI)
+
 		return sources
 	}
 
-	hz := nicFrequency(luid)
-	if hz == 0 {
+	hz, err := nicFrequency(luid)
+	if err != nil {
+		scan.failed("nic-clock:", "clock", err)
+
 		return sources
 	}
 
@@ -44,7 +49,12 @@ func appendNICClock(sources []Source, key string, luid uint64) []Source {
 				return err
 			}
 
-			if nicFrequency(luid) != hz {
+			current, err := nicFrequency(luid)
+			if err != nil {
+				return err
+			}
+
+			if current != hz {
 				return ErrUnavailable
 			}
 
@@ -67,13 +77,17 @@ func appendNICClock(sources []Source, key string, luid uint64) []Source {
 	return append(sources, source)
 }
 
-func nicFrequency(luid uint64) uint64 {
+func nicFrequency(luid uint64) (uint64, error) {
 	var caps timestampCapabilities
 
 	status, _, _ := syscall.SyscallN(supportedTimestamps.Addr(), uintptr(unsafe.Pointer(&luid)), uintptr(unsafe.Pointer(&caps)))
-	if status != 0 || caps.cross != 1 {
-		return 0
+	if status != 0 {
+		return 0, syscall.Errno(status)
 	}
 
-	return caps.hz
+	if caps.cross != 1 || caps.hz == 0 {
+		return 0, errors.ErrUnsupported
+	}
+
+	return caps.hz, nil
 }

@@ -20,7 +20,7 @@ func (region pages) touch(page int) {
 	}
 }
 
-func appendSystem(sources []Source) []Source {
+func (scan *discovery) appendSystem(sources []Source) []Source {
 	// One dependent load per page puts pressure on translations, without
 	// assuming any particular TLB miss rate or physical page size.
 	page := os.Getpagesize()
@@ -32,12 +32,14 @@ func appendSystem(sources []Source) []Source {
 		Source{Name: "clock-comparison", Group: "clock", Kind: Observation, lanes: clockLanes, observe: clockComparison},
 	)
 
-	return appendNative(sources)
+	return scan.appendNative(sources)
 }
 
-func appendProbe(sources []Source, probe *activity) []Source {
+func (scan *discovery) appendProbe(sources []Source, probe *activity) []Source {
 	_, err := probe.read()
 	if err != nil {
+		scan.failed(probe.name, probe.group, err)
+
 		return sources
 	}
 

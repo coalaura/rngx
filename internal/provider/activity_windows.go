@@ -10,6 +10,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const dwmTimingSize = 292
+
 // PERFORMANCE_INFORMATION from psapi.h. All memory sizes are page counts.
 type performanceInfo struct {
 	size                              uint32
@@ -24,8 +26,8 @@ var (
 	compositionProc     = windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmGetCompositionTimingInfo")
 )
 
-func appendWindowsActivity(sources []Source) []Source {
-	sources = appendProbe(sources, &activity{
+func (scan *discovery) appendWindowsActivity(sources []Source) []Source {
+	sources = scan.appendProbe(sources, &activity{
 		name:    "memory-pages",
 		group:   "memory",
 		method:  "GetPerformanceInfo",
@@ -35,23 +37,66 @@ func appendWindowsActivity(sources []Source) []Source {
 		read:    windowsMemory,
 	})
 
-	sources = appendProbe(sources, &activity{
+	sources = scan.appendComposition(sources, compositionTiming)
+
+	return scan.appendWindowsDisks(scan.appendWindowsLinks(sources))
+}
+
+func (scan *discovery) appendComposition(sources []Source, read func() (counters, error)) []Source {
+	var initial counters
+
+	err := initializeGraphics(func() error {
+		var failure error
+
+		initial, failure = read()
+
+		return failure
+	})
+
+	if err != nil {
+		scan.failed("display:dwm", "graphics", err)
+
+		return sources
+	}
+
+	probe := &activity{
 		name:    "display:dwm",
 		group:   "graphics",
 		method:  "DWM composition timing",
 		labels:  []string{"refreshes", "vblank-qpc", "frames", "compose-qpc"},
 		minimum: 8 * time.Millisecond,
 		display: true,
-		read:    compositionTiming,
-	})
+	}
 
-	return appendWindowsDisks(appendWindowsLinks(sources))
+	// DWM can expose a live refresh clock without composition events.
+	// Keep the selected pairs fixed for the lifetime of this probe.
+	if initial[3] == 0 {
+		scan.failed("display.composition", "graphics", errDeviceIdle)
+		probe.labels = probe.labels[:2]
+
+		probe.read = func() (counters, error) {
+			values, err := read()
+
+			return counters{values[0], values[1]}, err
+		}
+	} else {
+		probe.read = func() (counters, error) {
+			values, err := read()
+			if err == nil && values[3] == 0 {
+				return counters{}, errMeasurement
+			}
+
+			return values, err
+		}
+	}
+
+	return append(sources, probe.source())
 }
 
 func windowsMemory() (counters, error) {
 	err := performanceInfoProc.Find()
 	if err != nil {
-		return counters{}, err
+		return counters{}, errAPI
 	}
 
 	var data performanceInfo
@@ -74,42 +119,66 @@ func windowsMemory() (counters, error) {
 func compositionTiming() (counters, error) {
 	err := compositionProc.Find()
 	if err != nil {
-		return counters{}, err
+		return counters{}, errAPI
 	}
 
 	// DWM_TIMING_INFO has one-byte packing, including unaligned QPC fields.
-	var data [292]byte
+	var data [dwmTimingSize]byte
 
 	binary.LittleEndian.PutUint32(data[:], uint32(len(data)))
 
 	status, _, _ := syscall.SyscallN(compositionProc.Addr(), 0, uintptr(unsafe.Pointer(&data)))
-	if int32(status) != 0 {
-		return counters{}, ErrUnavailable
+
+	err = dwmStatus(uint32(status))
+	if err != nil {
+		return counters{}, err
 	}
 
 	return dwmValues(data[:], performanceValue(queryCounter), frequency)
 }
 
+func dwmStatus(status uint32) error {
+	// The API specifies S_OK, not GetLastError, on success.
+	switch status {
+	case 0:
+		return nil
+	case 0x80070005:
+		return windows.ERROR_ACCESS_DENIED
+	case 0x80263001: // DWM_E_COMPOSITIONDISABLED
+		return errDeviceIdle
+	case 0x80004001, 0x80070032:
+		return errAPI
+	default:
+		return errInitialization
+	}
+}
+
 func dwmValues(data []byte, now, hz int64) (counters, error) {
-	if len(data) != 292 || binary.LittleEndian.Uint32(data) != 292 || now <= 0 || hz <= 0 {
-		return counters{}, ErrUnavailable
+	if len(data) != dwmTimingSize || binary.LittleEndian.Uint32(data) != dwmTimingSize || now <= 0 || hz <= 0 {
+		return counters{}, errMeasurement
 	}
 
 	vblank := binary.LittleEndian.Uint64(data[28:])
 	compose := binary.LittleEndian.Uint64(data[48:])
 
-	if vblank == 0 || vblank > uint64(now) || uint64(now)-vblank > uint64(hz) || compose == 0 || compose > uint64(now) {
-		return counters{}, ErrUnavailable
+	if vblank == 0 || vblank > uint64(now) || uint64(now)-vblank > uint64(hz) || compose > uint64(now) {
+		return counters{}, errMeasurement
+	}
+
+	if compose == 0 || uint64(now)-compose > uint64(hz) {
+		return counters{binary.LittleEndian.Uint64(data[36:]), vblank}, nil
 	}
 
 	return counters{binary.LittleEndian.Uint64(data[36:]), vblank, binary.LittleEndian.Uint64(data[56:]), compose}, nil
 }
 
-func appendWindowsLinks(sources []Source) []Source {
+func (scan *discovery) appendWindowsLinks(sources []Source) []Source {
 	var table *windows.MibIfTable2
 
 	err := windows.GetIfTable2Ex(windows.MibIfTableNormal, &table)
 	if err != nil || table == nil {
+		scan.failed("", "network", err)
+
 		return sources
 	}
 
@@ -146,9 +215,13 @@ func appendWindowsLinks(sources []Source) []Source {
 			minimum: 10 * time.Millisecond,
 			read: func() (counters, error) {
 				current := windows.MibIfRow2{InterfaceLuid: luid}
-				err := windows.GetIfEntry2Ex(windows.MibIfTableNormal, &current)
 
-				if err != nil || !usableWindowsLink(&current) || current.InterfaceIndex != number || current.InterfaceGuid != identity || [6]byte(current.PermanentPhysicalAddress[:]) != address {
+				err := windows.GetIfEntry2Ex(windows.MibIfTableNormal, &current)
+				if err != nil {
+					return counters{}, err
+				}
+
+				if !usableWindowsLink(&current) || current.InterfaceIndex != number || current.InterfaceGuid != identity || [6]byte(current.PermanentPhysicalAddress[:]) != address {
 					return counters{}, ErrUnavailable
 				}
 
@@ -157,11 +230,15 @@ func appendWindowsLinks(sources []Source) []Source {
 		}
 
 		sources = append(sources, probe.source())
-		sources = appendNICClock(sources, key, luid)
+		sources = scan.appendNICClock(sources, key, luid)
 
 		if len(seen) == maxActivityDevices {
 			break
 		}
+	}
+
+	if len(seen) == 0 {
+		scan.failed("", "network", errDeviceIdle)
 	}
 
 	return sources

@@ -36,11 +36,17 @@ func openEvent(config uint64) (int, error) {
 	return unix.PerfEventOpen(&attribute, 0, -1, -1, unix.PERF_FLAG_FD_CLOEXEC)
 }
 
-func appendPerformance(sources []Source) []Source {
+func (scan *discovery) appendPerformance(sources []Source) []Source {
 	for config, name := range performanceEvents {
 		base := "perf:" + name
 
 		fd, err := openEvent(uint64(config))
+		if errors.Is(err, unix.ENOSYS) {
+			sources = append(sources, Source{Name: base, Group: "cpu-timing", Kind: Observation, disabled: errAPI, observe: unsupportedObservation})
+
+			continue
+		}
+
 		if unsupported(err) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
 			sources = append(sources, Source{Name: base, Group: "cpu-timing", Kind: Observation, disabled: errors.ErrUnsupported, observe: unsupportedObservation})
 
@@ -49,6 +55,8 @@ func appendPerformance(sources []Source) []Source {
 
 		if err == nil {
 			unix.Close(fd)
+		} else {
+			scan.failed(base, "cpu-timing", err)
 		}
 
 		var probe performanceProbe

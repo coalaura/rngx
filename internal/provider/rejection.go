@@ -23,6 +23,8 @@ func Rejection(err error) string {
 		return "canceled"
 	case errors.Is(err, fs.ErrPermission):
 		return "permission denied"
+	case errors.Is(err, errMeasurement), errors.Is(err, errAPI), errors.Is(err, errDeviceIdle), errors.Is(err, errInitialization):
+		return discoveryReason(err)
 	case unsupported(err):
 		return "unsupported"
 	case errors.Is(err, errWorkloadBaseline):
@@ -33,6 +35,12 @@ func Rejection(err error) string {
 		return "counter stopped or multiplexed"
 	case errors.Is(err, errVariation):
 		return "insufficient variation"
+	case errors.Is(err, errTransferStart):
+		return "cache peer startup failed"
+	case errors.Is(err, errTransferSpins):
+		return "cache spin budget exhausted"
+	case errors.Is(err, errTransferSchedule):
+		return "cache scheduling contention"
 	case errors.Is(err, errClockRate):
 		return "insufficient rate residuals"
 	case errors.Is(err, errClockBracket):

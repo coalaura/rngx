@@ -22,8 +22,8 @@ func processClock() (string, eventReader, bool) {
 	}, false
 }
 
-func appendUsage(sources []Source) []Source {
-	return appendProbe(sources, &activity{
+func (scan *discovery) appendUsage(sources []Source) []Source {
+	return scan.appendProbe(sources, &activity{
 		name:    "process-activity",
 		process: true,
 		group:   "cpu-timing",

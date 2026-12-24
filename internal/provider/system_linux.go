@@ -9,10 +9,10 @@ import (
 	"strings"
 )
 
-func appendNative(sources []Source) []Source {
-	sources = appendUsage(sources)
-	sources = appendKernelActivity(sources)
-	sources = appendProbe(sources, &activity{
+func (scan *discovery) appendNative(sources []Source) []Source {
+	sources = scan.appendUsage(sources)
+	sources = scan.appendKernelActivity(sources)
+	sources = scan.appendProbe(sources, &activity{
 		name:   "interrupts",
 		device: "kernel-interrupts",
 		group:  "cpu-timing",
@@ -21,9 +21,9 @@ func appendNative(sources []Source) []Source {
 		read:   procReader(),
 	})
 
-	sources = appendPower(sources, "/sys/devices/system/cpu")
+	sources = scan.appendPower(sources, "/sys/devices/system/cpu")
 
-	return appendPerformance(sources)
+	return scan.appendPerformance(sources)
 }
 
 func procReader() func() (counters, error) {
@@ -145,7 +145,7 @@ func powerProbe(name, label string, gauge bool, paths ...string) *activity {
 	}
 }
 
-func appendPower(sources []Source, root string) []Source {
+func (scan *discovery) appendPower(sources []Source, root string) []Source {
 	// Sample representative policies rather than every logical CPU.
 	policies := directory(root + "/cpufreq")
 	if len(policies) == 0 {
@@ -168,8 +168,8 @@ func appendPower(sources []Source, root string) []Source {
 			frequency = path + "/scaling_cur_freq"
 		}
 
-		sources = appendProbe(sources, powerProbe("frequency:"+policy, "kHz", true, frequency))
-		sources = appendProbe(sources, powerProbe("transitions:"+policy, "transitions", false, path+"/stats/total_trans"))
+		sources = scan.appendProbe(sources, powerProbe("frequency:"+policy, "kHz", true, frequency))
+		sources = scan.appendProbe(sources, powerProbe("transitions:"+policy, "transitions", false, path+"/stats/total_trans"))
 
 		if len(sources) > before {
 			selected++
@@ -183,7 +183,8 @@ func appendPower(sources []Source, root string) []Source {
 	for index := range 4 {
 		state := "state" + strconv.Itoa(index)
 		path := root + "/cpu0/cpuidle/" + state
-		sources = appendProbe(sources, powerProbe("idle:"+state, "residency-us", false, path+"/time", path+"/usage"))
+
+		sources = scan.appendProbe(sources, powerProbe("idle:"+state, "residency-us", false, path+"/time", path+"/usage"))
 	}
 
 	return sources

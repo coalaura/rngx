@@ -2,7 +2,7 @@
 
 package provider
 
-func appendDevices(sources []Source) []Source {
+func (scan *discovery) appendDevices(sources []Source) []Source {
 	return sources
 }
 

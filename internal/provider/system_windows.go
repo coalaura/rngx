@@ -75,15 +75,17 @@ func processCycles() (uint64, error) {
 	return cycles, nil
 }
 
-func appendNative(sources []Source) []Source {
-	sources = appendWindowsActivity(sources)
+func (scan *discovery) appendNative(sources []Source) []Source {
+	sources = scan.appendWindowsActivity(sources)
 
 	_, err := processCycles()
 	if err == nil {
 		sources = append(sources, Source{Name: "process-cycles", Group: "cpu-timing", Kind: Observation, observe: cycleDeltas})
+	} else {
+		scan.failed("process-cycles", "cpu-timing", err)
 	}
 
-	sources = appendProbe(sources, &activity{
+	sources = scan.appendProbe(sources, &activity{
 		name:    "process-faults",
 		process: true,
 		group:   "cpu-timing",
@@ -92,7 +94,7 @@ func appendNative(sources []Source) []Source {
 		read:    processFaults,
 	})
 
-	sources = appendProbe(sources, &activity{
+	sources = scan.appendProbe(sources, &activity{
 		name:   "context-switches",
 		group:  "cpu-timing",
 		method: "SystemContextSwitchInformation",
@@ -102,12 +104,15 @@ func appendNative(sources []Source) []Source {
 
 	count := windows.GetActiveProcessorCount(0xffff)
 	if count == 0 || count > 1024 {
+		scan.failed("interrupts", "cpu-timing", errInitialization)
+		scan.failed("processor-power", "cpu-timing", errInitialization)
+
 		return sources
 	}
 
 	times := make([]processorTimes, count)
 
-	sources = appendProbe(sources, &activity{
+	sources = scan.appendProbe(sources, &activity{
 		name:   "interrupts",
 		group:  "cpu-timing",
 		method: "SystemProcessorPerformanceInformation",
@@ -116,10 +121,14 @@ func appendNative(sources []Source) []Source {
 			var written uint32
 
 			size := uint32(unsafe.Sizeof(times[0]))
-			err := windows.NtQuerySystemInformation(windows.SystemProcessorPerformanceInformation, unsafe.Pointer(&times[0]), count*size, &written)
 
-			if err != nil || written == 0 || written%size != 0 || written > count*size {
-				return counters{}, ErrUnavailable
+			err := windows.NtQuerySystemInformation(windows.SystemProcessorPerformanceInformation, unsafe.Pointer(&times[0]), count*size, &written)
+			if err != nil {
+				return counters{}, err
+			}
+
+			if written == 0 || written%size != 0 || written > count*size {
+				return counters{}, errMeasurement
 			}
 
 			var values counters
@@ -137,7 +146,7 @@ func appendNative(sources []Source) []Source {
 
 	power := make([]processorPower, count)
 
-	return appendProbe(sources, &activity{
+	return scan.appendProbe(sources, &activity{
 		name:   "processor-power",
 		group:  "cpu-timing",
 		method: "CallNtPowerInformation, aggregate MHz and idle states",
@@ -201,8 +210,12 @@ func contextSwitches() (counters, error) {
 	)
 
 	err := windows.NtQuerySystemInformation(windows.SystemContextSwitchInformation, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), &written)
-	if err != nil || written < 4 {
-		return counters{}, ErrUnavailable
+	if err != nil {
+		return counters{}, err
+	}
+
+	if written < 4 {
+		return counters{}, errMeasurement
 	}
 
 	return counters{uint64(info[0])}, nil

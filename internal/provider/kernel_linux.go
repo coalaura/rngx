@@ -7,11 +7,11 @@ import (
 	"time"
 )
 
-func appendKernelActivity(sources []Source) []Source {
-	sources = appendProbe(sources, vmProbe("memory-pages", true, "nr_free_pages", "nr_anon_pages", "nr_dirty", "nr_writeback"))
-	sources = appendProbe(sources, vmProbe("memory-paging", false, "pgpgin", "pgpgout", "pgsteal_kswapd", "pgsteal_direct"))
-	sources = appendProbe(sources, vmProbe("memory-swap", false, "pswpin", "pswpout"))
-	sources = appendProbe(sources, vmProbe("memory-compression", false, "zswpin", "zswpout", "zswpwb"))
+func (scan *discovery) appendKernelActivity(sources []Source) []Source {
+	sources = scan.appendProbe(sources, vmProbe("memory-pages", true, "nr_free_pages", "nr_anon_pages", "nr_dirty", "nr_writeback"))
+	sources = scan.appendProbe(sources, vmProbe("memory-paging", false, "pgpgin", "pgpgout", "pgsteal_kswapd", "pgsteal_direct"))
+	sources = scan.appendProbe(sources, vmProbe("memory-swap", false, "pswpin", "pswpout"))
+	sources = scan.appendProbe(sources, vmProbe("memory-compression", false, "zswpin", "zswpout", "zswpwb"))
 
 	resources := [...]string{"cpu", "memory", "io"}
 
@@ -26,7 +26,7 @@ func appendKernelActivity(sources []Source) []Source {
 
 		var buffer [512]byte
 
-		sources = appendProbe(sources, &activity{
+		sources = scan.appendProbe(sources, &activity{
 			name:    "pressure-" + resource,
 			group:   "pressure",
 			method:  "PSI cumulative stalls",
@@ -43,7 +43,7 @@ func appendKernelActivity(sources []Source) []Source {
 		})
 	}
 
-	return appendProbe(sources, &activity{
+	return scan.appendProbe(sources, &activity{
 		name:    "softirqs",
 		group:   "cpu-timing",
 		device:  "kernel-interrupts",

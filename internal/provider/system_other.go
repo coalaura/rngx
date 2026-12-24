@@ -2,6 +2,6 @@
 
 package provider
 
-func appendSystem(sources []Source) []Source {
+func (scan *discovery) appendSystem(sources []Source) []Source {
 	return sources
 }

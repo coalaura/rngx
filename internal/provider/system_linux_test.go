@@ -83,7 +83,9 @@ func TestPowerSources(t *testing.T) {
 		}
 	}
 
-	sources := discoverSensors(appendPower(nil, root), root)
+	var scan discovery
+
+	sources := scan.discoverSensors(scan.appendPower(nil, root), root)
 
 	expected := map[string]counters{
 		"frequency:policy0":                      {2600000},
@@ -108,7 +110,7 @@ func TestPowerSources(t *testing.T) {
 }
 
 func BenchmarkPowerTelemetry(b *testing.B) {
-	sources := appendSensors(nil)
+	sources := new(discovery).discoverSensors(nil, "/sys/class")
 
 	for _, source := range sources {
 		if source.burst != nil {

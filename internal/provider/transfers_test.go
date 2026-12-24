@@ -134,6 +134,50 @@ func TestTransferLimits(t *testing.T) {
 	}
 }
 
+func TestTransferWaitFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var line ownership
+
+		err := line.start(t.Context(), make(chan struct{}))
+		if !errors.Is(err, errTransferStart) {
+			t.Fatal("missing peer", err)
+		}
+
+		budget := transferWait{deadline: time.Now().Add(transferLimit), remaining: 1}
+
+		err = budget.wait(t.Context(), &line, 1)
+		if !errors.Is(err, errTransferSpins) || budget.remaining != 0 {
+			t.Fatal("unbounded spin", err)
+		}
+
+		time.Sleep(transferLimit)
+
+		err = budget.wait(t.Context(), &line, 1)
+		if !errors.Is(err, errTransferSchedule) {
+			t.Fatal("missed deadline", err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err = budget.wait(ctx, &line, 1)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal("ignored cancellation")
+		}
+
+		reasons := make(map[string]bool)
+		failures := []error{errTransferStart, errTransferSpins, errTransferSchedule, errVariation}
+
+		for _, failure := range failures {
+			reasons[Rejection(failure)] = true
+		}
+
+		if len(reasons) != len(failures) {
+			t.Fatal(reasons)
+		}
+	})
+}
+
 func TestDisplayContinuity(t *testing.T) {
 	probe := activity{group: "graphics", display: true}
 	now := time.Now()

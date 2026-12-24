@@ -76,8 +76,10 @@ Every discovered source is classified by provenance and runtime health:
 
 `rngx` only considers paths that expose hardware seed material or an SoC RNG register directly:
 
-- **x86-64 (`RDSEEDQ`):** 64-bit Intel/AMD `RDSEED` with vendor, stepping, feature and host checks satisfied (no detected hypervisor). Known affected steppings and 16/32-bit `RDSEED` forms are excluded.
-- **Linux ARM/ARM64 (`stm32-rng`):** `/dev/hwrng` backed exclusively by `stm32-rng` with a platform driver binding and no detected device-tree hypervisor.
+- **x86-64 (`RDSEEDQ`):** 64-bit Intel/AMD `RDSEED` with vendor, stepping, feature and host checks satisfied. Linux also requires a recognized system or board vendor and consistent firmware and kernel evidence. Known affected steppings and 16/32-bit `RDSEED` forms are excluded.
+- **Linux ARM/ARM64 (`stm32-rng`):** `/dev/hwrng` backed exclusively by `stm32-rng` with a matching platform binding and STM32 device tree.
+
+Detected virtualization or inconclusive host checks keep these sources supplemental. Local checks can exclude genuine hardware and cannot rule out a hypervisor that conceals itself.
 
 Paths such as `RDRAND`, TPM `GetRandom`, emulatable instructions and generic `/dev/hwrng` drivers are classified as `Supplemental` because they expose generated output or lack verifiable provenance.
 
@@ -98,7 +100,7 @@ Hardware and device generators
   RDRAND                   Passed         Supplemental  No - DRBG output
 ```
 
-Adding `--verbose` to `--sources` also prints each source's dependency group, acquisition duration, provenance and offline hardware evidence label where available.
+Adding `--verbose` to `--sources` also prints each source's dependency group, acquisition duration, provenance and offline hardware evidence label where available. It summarizes discovery failures without exposing device paths or system identifiers.
 
 During generation, `--verbose` prints a summary of local contributors, byte counts and checks to stderr:
 

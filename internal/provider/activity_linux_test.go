@@ -17,6 +17,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func discoverActivity(probes []*activity, root string, network bool) []*activity {
+	return new(discovery).discoverActivity(probes, root, network)
+}
+
 func TestNetworkBackoff(t *testing.T) {
 	root := t.TempDir()
 	fixture(t, root, map[string]string{"ifindex": "2", "statistics/rx_packets": "2", "statistics/tx_packets": "3", "statistics/rx_bytes": "250", "statistics/tx_bytes": "310"})
@@ -540,7 +544,7 @@ func fixture(t *testing.T, path string, fields map[string]string) {
 func BenchmarkRawActivity(b *testing.B) {
 	benchmarkTiming(b, appendReadLatency(nil))
 
-	for _, probe := range activityDevices() {
+	for _, probe := range new(discovery).activityDevices() {
 		b.Run(probe.name, func(b *testing.B) {
 			b.ReportAllocs()
 

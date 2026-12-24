@@ -46,11 +46,13 @@ var (
 //go:cgo_import_dynamic cf_number CFNumberGetValue "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 //go:cgo_import_dynamic cf_equal CFEqual "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 
-func appendDarwinDisks(sources []Source) []Source {
+func (scan *discovery) appendDarwinDisks(sources []Source) []Source {
 	class := "IOBlockStorageDriver\x00"
 
 	match, _, _ := callLibSystem(serviceMatch, uintptr(unsafe.Pointer(unsafe.StringData(class))), 0, 0)
 	if match == 0 {
+		scan.failed("", "storage", errAPI)
+
 		return sources
 	}
 
@@ -59,6 +61,8 @@ func appendDarwinDisks(sources []Source) []Source {
 	// Both IOServiceGetMatching* calls consume the matching dictionary.
 	status, _, _ := callLibSystem(matchingServices, 0, match, uintptr(unsafe.Pointer(&iterator)))
 	if int32(status) != 0 || iterator == 0 {
+		scan.failed("", "storage", errInitialization)
+
 		return sources
 	}
 
@@ -66,6 +70,7 @@ func appendDarwinDisks(sources []Source) []Source {
 
 	seen := make(map[uint64]*activity, maxActivityDevices)
 	controllers := make(map[uint64]*activity, maxActivityDevices)
+	before := len(sources)
 
 	for range 32 {
 		driver, _, _ := callLibSystem(nextObject, uintptr(iterator), 0, 0)
@@ -95,6 +100,10 @@ func appendDarwinDisks(sources []Source) []Source {
 		if len(seen) == maxActivityDevices {
 			break
 		}
+	}
+
+	if len(sources) == before {
+		scan.failed("", "storage", errInitialization)
 	}
 
 	return sources

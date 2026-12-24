@@ -7,6 +7,8 @@ import (
 
 const (
 	EvidenceVersion = "v2"
+	uncertainHost   = "inconclusive host provenance"
+	virtualHost     = "virtualization detected"
 
 	Validated             Assurance = "Validated"
 	Qualified             Assurance = "Qualified"

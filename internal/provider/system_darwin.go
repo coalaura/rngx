@@ -40,13 +40,13 @@ func processUsage() (usageInfo, error) {
 	return usage, nil
 }
 
-func appendNative(sources []Source) []Source {
-	sources = appendUsage(sources)
-	sources = appendMachMemory(sources)
-	sources = appendDarwinLinks(sources)
-	sources = appendDarwinDisks(sources)
+func (scan *discovery) appendNative(sources []Source) []Source {
+	sources = scan.appendUsage(sources)
+	sources = scan.appendMachMemory(sources)
+	sources = scan.appendDarwinLinks(sources)
+	sources = scan.appendDarwinDisks(sources)
 
-	sources = appendProbe(sources, &activity{
+	sources = scan.appendProbe(sources, &activity{
 		name:    "process-performance",
 		process: true,
 		group:   "cpu-timing",
@@ -59,7 +59,7 @@ func appendNative(sources []Source) []Source {
 		},
 	})
 
-	return appendProbe(sources, &activity{
+	return scan.appendProbe(sources, &activity{
 		name:    "process-power",
 		process: true,
 		group:   "cpu-timing",

@@ -1,7 +1,7 @@
-//go:build !windows && !darwin
+//go:build !windows && !darwin && !linux
 
 package provider
 
 func nativeCPU() string {
-	return ""
+	return uncertainHost
 }

@@ -25,7 +25,7 @@ const (
 	sensorBudget     = 10 * time.Second
 	sensorExtension  = 6 * time.Second
 	// One baseline and 32 one-second PDH intervals, with scheduling slack.
-	snapshotBudget = (assessmentFloor + 4) * time.Second
+	snapshotBudget = (assessmentFloor + 6) * time.Second
 	hardwareRounds = 4
 	hardwareBin    = 2 * time.Millisecond
 	sharedBin      = 250 * time.Millisecond
@@ -646,6 +646,7 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 				}
 
 				accepted := refs[0]
+				result.windowStart = origin
 				result.traceAccepted = refs[:1:1]
 				refs = refs[1:]
 
@@ -660,6 +661,8 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 				if source.burst != nil {
 					var baseline bool
+
+					result.previousPoll = previous
 
 					result.tracePoll = func(end time.Time, latency time.Duration, current, delta counters, reset bool) {
 						elapsed := end.Sub(origin)
@@ -677,14 +680,18 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 						if !start.IsZero() {
 							interval = end.Sub(start)
-							offer(&tap.lanes[0], elapsed, int64(interval), 0)
 
 							if source.burst.snapshot != nil {
+								tap.lanes[0].offer(elapsed, int64(interval))
 								interval = result.acquisitionInterval
+							} else {
+								offer(&tap.lanes[0], elapsed, int64(interval), 0)
 							}
 						}
 
-						offer(&tap.lanes[1], elapsed, int64(latency), 0)
+						// Read latency is diagnostic only. Snapshot spacing in the
+						// production record uses the provider clock, not delivery time.
+						tap.lanes[1].offer(elapsed, int64(latency))
 
 						// Only two completed polls in this window can supply a delta.
 						baseline = reset || interval <= 0 || interval > elapsed || origin.IsZero()

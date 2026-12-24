@@ -114,11 +114,12 @@ func command(output io.Writer) *cli.Command {
 				return err
 			}
 
-			sources := provider.DiscoverContext(ctx)
+			sources, issues := provider.DiscoverWithDiagnostics(ctx)
 			physical := command.Bool("physical")
 
 			if command.Bool("sources") {
 				summary.prepare(sources, verbose)
+				summary.issues = issues
 				results := provider.Collect(ctx, sources)
 				provider.Clear(results)
 

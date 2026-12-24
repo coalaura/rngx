@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -11,6 +13,9 @@ const (
 	wakeLimit     = 64 * time.Millisecond
 	spinLimit     = 65536
 	transferBatch = 4
+	transferLimit = 12 * time.Millisecond
+	transferSpins = 8
+	stoppedTurn   = ^uint32(0)
 )
 
 // Keep unrelated writes off the contested line, including on machines
@@ -20,6 +25,17 @@ type ownership struct {
 	turn atomic.Uint32
 	_    [128]byte
 }
+
+type transferWait struct {
+	deadline  time.Time
+	remaining int
+}
+
+var (
+	errTransferStart    = fmt.Errorf("%w: cache peer startup failed", ErrInactive)
+	errTransferSpins    = fmt.Errorf("%w: cache spin budget exhausted", ErrInactive)
+	errTransferSchedule = fmt.Errorf("%w: cache scheduling contention", ErrInactive)
+)
 
 func (line *ownership) await(turn uint32) bool {
 	for range spinLimit {
@@ -36,23 +52,85 @@ func (line *ownership) await(turn uint32) bool {
 	return false
 }
 
-// Allow dispatch of the other locked thread before timing starts.
-func (line *ownership) start(ctx context.Context) bool {
-	until := time.Now().Add(2 * time.Millisecond)
-
-	for range 64 {
-		if line.await(1) {
-			return true
+// Each side has one slow-path budget for the entire acquisition. Normal
+// handoffs need only the atomic load loop. Never reset a sample's clock.
+func (budget *transferWait) wait(ctx context.Context, line *ownership, turn uint32) error {
+	for !line.await(turn) {
+		err := ctx.Err()
+		if err != nil {
+			return err
 		}
 
-		if ctx.Err() != nil || time.Now().After(until) {
-			return false
+		if line.turn.Load() == stoppedTurn || !time.Now().Before(budget.deadline) {
+			return errTransferSchedule
 		}
 
+		if budget.remaining == 0 {
+			return errTransferSpins
+		}
+
+		budget.remaining--
 		runtime.Gosched()
 	}
 
-	return false
+	return nil
+}
+
+func (line *ownership) peer(ctx context.Context, ready chan<- struct{}) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if !line.turn.CompareAndSwap(0, 1) {
+		return errTransferStart
+	}
+
+	close(ready)
+
+	// Complete one untimed exchange after both locked threads are live.
+	startup := transferWait{deadline: time.Now().Add(transferLimit), remaining: 64}
+
+	err := startup.wait(ctx, line, 2)
+	if err != nil || !line.turn.CompareAndSwap(2, 3) {
+		return errTransferStart
+	}
+
+	budget := transferWait{deadline: time.Now().Add(transferLimit), remaining: transferSpins}
+
+	for turn := uint32(4); turn <= 2*threadSamples*transferBatch+2; turn += 2 {
+		err = budget.wait(ctx, line, turn)
+		if err != nil {
+			return err
+		}
+
+		if !line.turn.CompareAndSwap(turn, turn+1) {
+			return errTransferSchedule
+		}
+	}
+
+	return nil
+}
+
+func (line *ownership) start(ctx context.Context, ready <-chan struct{}) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(transferLimit):
+		return errTransferStart
+	case <-ready:
+	}
+
+	if !line.turn.CompareAndSwap(1, 2) {
+		return errTransferStart
+	}
+
+	startup := transferWait{deadline: time.Now().Add(transferLimit), remaining: 64}
+
+	err := startup.wait(ctx, line, 3)
+	if err != nil {
+		return errTransferStart
+	}
+
+	return nil
 }
 
 func appendTransfers(sources []Source) []Source {
@@ -72,7 +150,7 @@ func cacheTransfer(ctx context.Context, result *Result) error {
 	}
 
 	if runtime.GOMAXPROCS(0) < 2 {
-		return ErrInactive
+		return errTransferSchedule
 	}
 
 	defer beginWorkload()()
@@ -86,56 +164,56 @@ func cacheTransfer(ctx context.Context, result *Result) error {
 
 	var line ownership
 
-	done := make(chan struct{})
+	ready := make(chan struct{})
+	done := make(chan error, 1)
 
 	go func() {
-		defer close(done)
-
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-
-		if !line.turn.CompareAndSwap(0, 1) {
-			return
+		failure := line.peer(ctx, ready)
+		if failure != nil {
+			line.turn.Store(stoppedTurn)
 		}
 
-		// During startup the waiting goroutine may still be parked.
-		for range 16 {
-			if line.await(2) || line.turn.Load() > 2 {
-				break
-			}
-		}
-
-		for turn := uint32(2); turn <= 2*threadSamples*transferBatch+2; turn += 2 {
-			if !line.await(turn) || !line.turn.CompareAndSwap(turn, turn+1) {
-				return
-			}
-		}
+		done <- failure
 	}()
 
-	defer func() {
-		line.turn.Store(^uint32(0))
-		<-done
-	}()
-
-	runtime.Gosched()
-
-	if !line.start(ctx) || !line.turn.CompareAndSwap(1, 2) || !line.await(3) {
-		err = ctx.Err()
-		if err != nil {
-			return err
-		}
-
-		return ErrInactive
+	err = line.start(ctx, ready)
+	if err == nil {
+		err = line.measure(ctx, result, read)
 	}
 
+	line.turn.Store(stoppedTurn)
+	peerErr := <-done
+
+	if errors.Is(err, errTimer) {
+		return err
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if peerErr != nil && (err == nil || errors.Is(err, errTransferSchedule)) {
+		return peerErr
+	}
+
+	return err
+}
+
+func (line *ownership) measure(ctx context.Context, result *Result, read func() uint64) error {
 	turn := uint32(3)
+	budget := transferWait{deadline: time.Now().Add(transferLimit), remaining: transferSpins}
 
 	return measureDeltas(ctx, result, threadSamples, func() (int64, error) {
 		before := read()
 
 		for range transferBatch {
-			if !line.turn.CompareAndSwap(turn, turn+1) || !line.await(turn+2) {
-				return 0, ErrInactive
+			if !line.turn.CompareAndSwap(turn, turn+1) {
+				return 0, errTransferSchedule
+			}
+
+			err := budget.wait(ctx, line, turn+2)
+			if err != nil {
+				return 0, err
 			}
 
 			turn += 2

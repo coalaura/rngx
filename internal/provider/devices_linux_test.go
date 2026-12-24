@@ -131,6 +131,15 @@ func TestSensorUpdates(t *testing.T) {
 	if !slices.Equal(readings, []int64{1000, 1000, 1020}) {
 		t.Fatalf("unexpected raw readings: %v", readings)
 	}
+
+	write("1030")
+
+	result.windowStart = probe.last.Add(time.Nanosecond)
+
+	err = probe.read(&result)
+	if !errors.Is(err, errBaseline) || result.Samples != 1 || probe.minimum != time.Second {
+		t.Fatal("change crossed assessment window", err)
+	}
 }
 
 func TestSensorOverlap(t *testing.T) {
@@ -286,7 +295,7 @@ func TestSensorAliases(t *testing.T) {
 		}
 	}
 
-	sources := discoverSensors(nil, root)
+	sources := new(discovery).discoverSensors(nil, root)
 	if len(sources) != 5 {
 		t.Fatalf("expected two temperatures, two energy domains and one voltage: %v", sources)
 	}
@@ -337,7 +346,7 @@ func TestSensorDiscovery(t *testing.T) {
 		}
 	}
 
-	sources := discoverSensors([]Source{{Name: "existing"}}, root)[1:]
+	sources := new(discovery).discoverSensors([]Source{{Name: "existing"}}, root)[1:]
 	if len(sources) != maxSensors || len(sources) <= maxWorkers {
 		t.Fatalf("discovered %d sensors", len(sources))
 	}
@@ -361,7 +370,7 @@ func TestSensorDiscovery(t *testing.T) {
 func BenchmarkRawTelemetry(b *testing.B) {
 	ctx := b.Context()
 
-	sources := appendSensors(appendTiming(nil))
+	sources := new(discovery).discoverSensors(appendTiming(nil), "/sys/class")
 	sensors := 0
 
 	for index := range sources {

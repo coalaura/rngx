@@ -16,11 +16,20 @@ func rdseed() (value uint64, valid bool)
 func rdrand() (value uint64, valid bool)
 
 func appendCPU(sources []Source) []Source {
+	return cpuSources(sources, nativeCPU)
+}
+
+func fallbackCPU() []Source {
+	return cpuSources(nil, func() string {
+		return uncertainHost
+	})
+}
+
+func cpuSources(sources []Source, provenance func() string) []Source {
 	maximum, vendorB, vendorC, vendorD := cpuid(0)
 	signature, _, features, _ := cpuid(1)
 	intel := vendorB == 0x756e6547 && vendorD == 0x49656e69 && vendorC == 0x6c65746e
 	amd := vendorB == 0x68747541 && vendorD == 0x69746e65 && vendorC == 0x444d4163
-	virtual := features>>31 != 0
 
 	var extended uint32
 
@@ -28,14 +37,10 @@ func appendCPU(sources []Source) []Source {
 		_, extended, _, _ = cpuid(7)
 	}
 
-	host := nativeCPU()
+	host := cpuHost(features, cpuid, provenance)
 	group := "cpu-rng"
 
-	if virtual {
-		host = hypervisorIdentity(cpuid)
-	}
-
-	if host != "" {
+	if host != "" && host != uncertainHost {
 		group = "virtual-rng"
 	}
 
@@ -69,6 +74,21 @@ func appendCPU(sources []Source) []Source {
 		Source{Name: "rdseed", Group: group, Kind: kind, Origin: origin, Evidence: evidence, Exclusion: reason, Read: instruction(supported && !broken, rdseed)},
 		Source{Name: "rdrand", Group: group, Kind: Generated, Exclusion: "DRBG output", Read: instruction(random, rdrand)},
 	)
+}
+
+func cpuHost(features uint32, query func(uint32) (uint32, uint32, uint32, uint32), provenance func() string) string {
+	// Some VMMs hide the feature bit but leave the hypervisor namespace.
+	// An out-of-range query on bare metal can echo the last basic leaf.
+	maximum, first, second, third := query(0x40000000)
+
+	// Older KVM versions advertise KVMKVMKVM with a zero maximum.
+	legacyKVM := first == 0x4b4d564b && second == 0x564b4d56 && third == 0x4d
+
+	if features>>31 != 0 || legacyKVM || maximum >= 0x40000000 && maximum < 0x40010000 {
+		return hypervisorIdentity(query)
+	}
+
+	return provenance()
 }
 
 // Microsoft TLFS, Feature Discovery and HV_PARTITION_PRIVILEGE_MASK.
