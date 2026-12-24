@@ -1,0 +1,284 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1780" viewBox="0 0 1200 1780" role="img" aria-labelledby="title description">
+  <title id="title">rngx architecture and data flow</title>
+  <desc id="description">Source discovery checks host and device provenance. The registry collects observations and hardware windows in parallel. Health checks and evidence determine which records each mode can use. Secure mode mixes a digest of accepted records with 48 mandatory OS bytes and reseeds HMAC_DRBG-SHA-256 every MiB. Physical mode selects qualified hardware, consuming 128 fresh bytes from each contributor per SHA3-256 block. The outer loops request fresh samples for longer output. The encoder writes to stdout. Probes and diagnostic reports use stderr.</desc>
+  <defs>
+    <linearGradient id="spectrum" x2="1" y2=".16">
+      <stop stop-color="#7373ca"/>
+      <stop offset=".23" stop-color="#5279ce"/>
+      <stop offset=".48" stop-color="#328aa6"/>
+      <stop offset=".67" stop-color="#318c79"/>
+      <stop offset="1" stop-color="#328aa6"/>
+    </linearGradient>
+    <style>
+      text { font-family: Inter, "Segoe UI", "Helvetica Neue", Arial, sans-serif; font-size: 20px; text-anchor: middle; fill: #40546e; }
+      .name { font-weight: 700; font-size: 23px; letter-spacing: -.5px; fill: #19283c; }
+      .probe { font-size: 21.5px; }
+      .code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+      .small { font-size: 18px; font-weight: 500; }
+      .tag { font-size: 17px; font-weight: 600; letter-spacing: .2px; }
+      .start { text-anchor: start; }
+      .end { text-anchor: end; }
+      .frame { stroke: #c8d3e2; stroke-width: 1.5; fill: none; }
+      .node { fill: #f8fafc; stroke: #c8d3e2; stroke-width: 1.6; }
+      .collector { fill: #7373ca; stroke: #7373ca; }
+      .common { fill: #328aa6; stroke: #328aa6; }
+      .secure { fill: #5279ce; stroke: #5279ce; }
+      .physical { fill: #318c79; stroke: #318c79; }
+      .tint { fill-opacity: 0.065; stroke-opacity: 0.65; stroke-width: 1.7; }
+      .purple { fill: #5b5bb2; }
+      .teal { fill: #176983; }
+      .blue { fill: #315ea9; }
+      .mint { fill: #136e5c; }
+      .quiet { fill: #4f6580; }
+      .flow { fill: none; stroke: #70849f; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+      .fork { stroke: url(#spectrum); }
+      .seed { stroke: #5279ce; }
+      .direct { stroke: #318c79; }
+      .shared { stroke: #328aa6; }
+      .return { stroke-width: 2; stroke-dasharray: 6 8; opacity: .8; }
+    </style>
+  </defs>
+  <g id="discovery">
+    <g>
+      <title>provider.DiscoverWithDiagnostics builds the local source list once per process.</title>
+      <rect class="node" x="56" y="12" width="324" height="110" rx="12"/>
+      <text class="name" x="218" y="46.5">Source discovery</text>
+      <text x="218" y="76.5">CPU features and OS APIs</text>
+      <text x="218" y="103.5">Devices and sensors</text>
+    </g>
+    <path class="flow" d="M381 67h48m-6-6 6 6-6 6"/>
+    <g>
+      <title>Virtual or inconclusive seed paths remain supplemental. Related sources share a group.</title>
+      <rect class="node" x="438" y="12" width="324" height="110" rx="12"/>
+      <text class="name" x="600" y="46.5">Provenance checks</text>
+      <text x="600" y="76.5">Host, firmware, drivers</text>
+      <text x="600" y="103.5">Dependency groups</text>
+    </g>
+    <path class="flow" d="M763 67h48m-6-6 6 6-6 6"/>
+    <g>
+      <title>The CLI selects Generator.Secure, Generator.Physical or a probe-only collection.</title>
+      <rect class="node" x="820" y="12" width="324" height="110" rx="12"/>
+      <text class="name" x="982" y="46.5">Mode selection</text>
+      <text x="982" y="76.5">All sources by default</text>
+      <text x="982" y="103.5"><tspan class="code small">--physical</tspan> → candidates</text>
+    </g>
+    <path class="flow" d="M982 123v9q0 12-12 12H612q-12 0-12 12v7m-6-6 6 6 6-6"/>
+  </g>
+
+  <g id="collection">
+    <g>
+      <title>The registry schedules parallel acquisitions and at most eight simultaneous polls. It retains health history, retry state and quarantine between collections.</title>
+      <rect class="tint collector" x="270" y="171" width="660" height="89" rx="12"/>
+      <text class="name" x="600" y="208.5">Source registry<tspan class="code tag purple">&#x2002;Registry.Collect</tspan></text>
+      <text x="600" y="238.5">Per-source history · 1 s budget · up to 32 workers</text>
+    </g>
+    <path class="flow fork" d="M600 261v9q0 13-13 13H194q-12 0-12 12v6M600 261v9q0 13 13 13h393q12 0 12 12v6M472 283q-12 0-12 12v6M728 283q12 0 12 12v6"/>
+    <path class="flow" d="M176 295l6 6 6-6"/>
+    <path class="flow seed" d="M454 295l6 6 6-6"/>
+    <path class="flow shared" d="M734 295l6 6 6-6"/>
+    <path class="flow direct" d="M1012 295l6 6 6-6"/>
+    <g>
+      <title>Execution jitter, page access, scheduling, cache transfers, wakeups and clock residuals.</title>
+      <rect class="node" x="56" y="309" width="252" height="116" rx="12"/>
+      <text class="name probe" x="182" y="346.5">Timing probes</text>
+      <text x="182" y="376.5">CPU, caches, pages</text>
+      <text x="182" y="403.5">Threads and clocks</text>
+    </g>
+    <g>
+      <title>Counter deltas, gauge changes, device timing, resource pressure, graphics and telemetry.</title>
+      <rect class="node" x="334" y="309" width="252" height="116" rx="12"/>
+      <text class="name probe" x="460" y="346.5">Activity probes</text>
+      <text x="460" y="376.5">I/O, IRQs, pressure</text>
+      <text x="460" y="403.5">Power, sensors, GPU</text>
+    </g>
+    <g>
+      <title>Generated output and unverified hardware paths, including generic hwrng, RNDRRS and virtualized CPU sources, can only supplement the OS seed.</title>
+      <rect class="node" x="614" y="309" width="252" height="116" rx="12"/>
+      <text class="name probe" x="740" y="346.5">Supplemental RNGs</text>
+      <text x="740" y="376.5">RDRAND, RNDR</text>
+      <text x="740" y="403.5">TPM, generic hwrng</text>
+    </g>
+    <g>
+      <title>These are the only possible direct hardware paths. Vendor, stepping, platform binding, virtualization and provenance checks apply.</title>
+      <rect class="node" x="892" y="309" width="252" height="116" rx="12"/>
+      <text class="name probe" x="1018" y="346.5">Seed candidates</text>
+      <text x="1018" y="376.5">Intel/AMD RDSEEDQ</text>
+      <text x="1018" y="403.5">Linux stm32-rng</text>
+    </g>
+    <path class="flow" d="M182 426v7q0 12 12 12h115q12 0 12 12v7M460 426v7q0 12-12 12H333q-12 0-12 12v7m-6-6 6 6 6-6"/>
+    <path class="flow" d="M740 426v7q0 12 12 12h115q12 0 12 12v7M1018 426v7q0 12-12 12H891q-12 0-12 12v7m-6-6 6 6 6-6"/>
+  </g>
+
+  <g id="health">
+    <g>
+      <title>Timing series are checked for unsuitable timers and periodic patterns. The provider compacts channel data and checks complete records for replay.</title>
+      <rect class="node" x="56" y="472" width="530" height="122" rx="12"/>
+      <text class="name" x="321" y="512.5">Observation checks</text>
+      <text x="321" y="542.5">Resolution, variation and replay</text>
+      <text x="321" y="569.5">Filter inactive channels before conditioning</text>
+    </g>
+    <g>
+      <title>Repeated words, periodic sequences and historical replays are checked across batches. A health failure rejects the entire window and quarantines the source.</title>
+      <rect class="node" x="614" y="472" width="530" height="122" rx="12"/>
+      <text class="name" x="879" y="512.5">Hardware health tests</text>
+      <text x="879" y="542.5">64 B batches · 512 B subwindows · 2 KiB total</text>
+      <text x="879" y="569.5">Repetition, proportion, bias, stuck bits, replay</text>
+    </g>
+    <path class="flow" d="M321 595v8q0 12 12 12h130q12 0 12 12v6m-6-6 6 6 6-6M879 595v8q0 12-12 12H737q-12 0-12 12v6m-6-6 6 6 6-6"/>
+    <g>
+      <title>The evidence label is diagnostic. Only a reviewed conditional entropy bound can upgrade qualified hardware to Validated.</title>
+      <rect class="tint common" x="348" y="641" width="504" height="102" rx="12"/>
+      <text class="name" x="600" y="685">Source assurance<tspan class="code tag teal">&#x2002;Status.Assurance</tspan></text>
+      <text x="600" y="715">Provenance, health and entropy bounds</text>
+    </g>
+    <g>
+      <title>A probe discards the raw data. It never invokes a generator.</title>
+      <rect class="node" x="56" y="634" width="238" height="116" rx="12"/>
+      <text class="name code" x="175" y="671.5">--sources</text>
+      <text x="175" y="701.5">Discard samples</text>
+      <text x="175" y="728.5">Report to stderr</text>
+    </g>
+    <path class="flow" d="M347 692h-45m6-6-6 6 6 6"/>
+    <g>
+      <title>Idle, incomplete and unavailable readings contribute no bytes. Hardware health failures quarantine the source within this process.</title>
+      <rect class="node" x="906" y="634" width="238" height="116" rx="12"/>
+      <text class="name" x="1025" y="671.5">Rejected</text>
+      <text x="1025" y="701.5">Discard the record</text>
+      <text x="1025" y="728.5">Quarantine on faults</text>
+    </g>
+    <path class="flow" d="M853 692h45m-6-6 6 6-6 6"/>
+    <path class="flow seed" d="M474 744v8q0 12-12 12H333q-12 0-12 12v6m-6-6 6 6 6-6"/>
+    <path class="flow direct" d="M726 744v8q0 12 12 12h129q12 0 12 12v6m-6-6 6 6 6-6"/>
+    <rect class="node" x="56" y="790" width="530" height="112" rx="12"/>
+    <text class="name blue" x="321" y="825.5">Supplemental</text>
+    <text x="321" y="855.5">Observations and generated bytes</text>
+    <text x="321" y="882.5">Hardware of uncertain origin</text>
+    <g>
+      <title>Qualified has no verified entropy bound. Validated requires reviewed evidence of at least 320 bits per 128 bytes. No current path is Validated.</title>
+      <rect class="node" x="614" y="790" width="530" height="112" rx="12"/>
+      <text class="name mint" x="879" y="825.5">Qualified or Validated</text>
+      <text x="879" y="855.5">Eligible hardware · complete 2 KiB window</text>
+      <text x="879" y="882.5">Validated requires a reviewed entropy bound</text>
+    </g>
+  </g>
+
+  <g id="generation" transform="translate(0 60)">
+    <path class="flow seed" d="M321 843v6q0 12 12 12h99q12 0 12 12v55M745 843v6q0 12-12 12H456q-12 0-12 12v55m-6-6 6 6 6-6"/>
+    <text class="name start blue" x="56" y="911">Secure mode<tspan class="code tag blue">&#x2002;default</tspan></text>
+    <text class="name start mint" x="614" y="911">Physical mode<tspan class="code tag mint">&#x2002;--physical</tspan></text>
+    <path class="flow direct" d="M1018 843v85m-6-6 6 6 6-6"/>
+    <g>
+      <title>Each initialization and reseed reads fresh OS bytes. A failed read stops secure generation.</title>
+      <rect class="tint secure" x="56" y="936" width="224" height="116" rx="12"/>
+      <text class="name blue" x="168" y="973.5">OS CSPRNG</text>
+      <text class="code" x="168" y="1003.5">crypto/rand</text>
+      <text x="168" y="1030.5">48 B required</text>
+    </g>
+    <g>
+      <title>The conditioner hashes whole accepted records using the field layout below. An empty set of local sources still produces a domain-separated digest.</title>
+      <rect class="tint secure" x="302" y="936" width="284" height="116" rx="12"/>
+      <text class="name code blue" x="444" y="973.5">SHA3-256</text>
+      <text x="444" y="1003.5">Accepted records, if any</text>
+      <text class="code small" x="444" y="1030.5">instantiate / reseed</text>
+    </g>
+    <g>
+      <title>Prefer the larger reviewed bound, then discovery order. Only selected contributors continue. A drop below the floor stops generation before writing the failed window.</title>
+      <rect class="tint physical" x="614" y="936" width="530" height="116" rx="12"/>
+      <text class="name code mint" x="879" y="973.5">PhysicalPolicy.Select</text>
+      <text x="879" y="1003.5">At most one source per dependency group</text>
+      <text x="879" y="1030.5">Stop if assurance falls below the initial level</text>
+    </g>
+    <path class="flow seed" d="M168 1053v7q0 12 12 12h129q12 0 12 12v6M444 1053v7q0 12-12 12h-99q-12 0-12 12v6m-6-6 6 6 6-6"/>
+    <path class="flow direct" d="M879 1053v37m-6-6 6 6 6-6"/>
+    <g>
+      <title>The local digest supplies personalization at instantiation and additional input at reseed. If no local source passes, the domain is still hashed.</title>
+      <rect class="tint secure" x="56" y="1098" width="530" height="116" rx="12"/>
+      <text class="name" x="321" y="1135.5">Seed material</text>
+      <text x="321" y="1165.5">32 B OS seed + 16 B nonce + 32 B digest</text>
+      <text x="321" y="1192.5">Reseed with 48 fresh OS bytes + 32 B digest</text>
+    </g>
+    <g>
+      <title>Each block hashes rngx/v2, physical, and the length-prefixed source name, group, kind, method and slice. Each contributing slice is consumed once.</title>
+      <rect class="tint physical" x="614" y="1098" width="530" height="116" rx="12"/>
+      <text class="name code mint" x="879" y="1135.5">SHA3-256</text>
+      <text x="879" y="1165.5">128 fresh bytes per selected source</text>
+      <text x="879" y="1192.5"><tspan class="code">physical</tspan> domain · one digest per block</text>
+    </g>
+    <path class="flow seed" d="M321 1215v37m-6-6 6 6 6-6"/>
+    <path class="flow direct" d="M879 1215v37m-6-6 6 6 6-6"/>
+    <g>
+      <title>The DRBG alone produces secure output. Each reseed recollects local inputs and obtains a fresh mandatory OS seed.</title>
+      <rect class="tint secure" x="56" y="1260" width="530" height="116" rx="12"/>
+      <text class="name code blue" x="321" y="1297.5">HMAC_DRBG-SHA-256</text>
+      <text x="321" y="1327.5">Generate up to 64 KiB per call</text>
+      <text x="321" y="1354.5">Update state after each call</text>
+    </g>
+    <g>
+      <title>The generator writes each digest directly and truncates the final block to the requested length. It clears unused staged bytes.</title>
+      <rect class="tint physical" x="614" y="1260" width="530" height="116" rx="12"/>
+      <text class="name mint" x="879" y="1297.5">Direct digest output</text>
+      <text x="879" y="1327.5">Up to 16 × 32 B blocks per window</text>
+      <text x="879" y="1354.5">No expansion or OS fallback</text>
+    </g>
+  </g>
+
+  <g id="repeat">
+    <path class="flow seed return" d="M55 1378H36q-14 0-14-14V230q0-14 14-14h212"/>
+    <path class="flow direct return" d="M1145 1378h19q14 0 14-14V230q0-14-14-14H952"/>
+    <path class="flow seed" d="M246 216h16m-6-6 6 6-6 6M16 827l6-6 6 6M16 453l6-6 6 6"/>
+    <path class="flow direct" d="M954 216h-16m6-6-6 6 6 6M1172 827l6-6 6 6M1172 453l6-6 6 6"/>
+    <text class="name blue" x="141" y="199">Reseed</text>
+    <text class="small" x="141" y="246">Every 1 MiB</text>
+    <text class="name mint" x="1059" y="199">Refill</text>
+    <text class="small" x="1059" y="246">Every 512 B</text>
+  </g>
+
+  <g id="output" transform="translate(0 60)">
+    <path class="flow seed" d="M321 1377v10q0 12 12 12h255q12 0 12 12v8"/>
+    <path class="flow direct" d="M879 1377v10q0 12-12 12H612q-12 0-12 12v8"/>
+    <path class="flow shared" d="M594 1413l6 6 6-6"/>
+    <path class="flow return" d="M335 1399H186q-12 0-12 12v8"/>
+    <path class="flow" d="M168 1413l6 6 6-6"/>
+    <g>
+      <title>Generator callbacks supply contributor names and byte counts to diagnostics without printing their samples.</title>
+      <rect class="node" x="56" y="1427" width="236" height="108" rx="12"/>
+      <text class="name code" x="174" y="1460.5">--verbose</text>
+      <text x="174" y="1490.5">Contributor stats</text>
+      <text x="174" y="1517.5">to stderr</text>
+    </g>
+    <g>
+      <title>The byte count is measured before encoding. Verbose generation reports go to stderr.</title>
+      <rect class="tint common" x="345" y="1427" width="510" height="108" rx="12"/>
+      <text class="name" x="600" y="1474">Output encoder</text>
+      <text x="600" y="1504">Raw bytes, hex, base32, base64 or base64url</text>
+    </g>
+    <path class="flow shared" d="M856 1481h44m-6-6 6 6-6 6"/>
+    <rect class="node" x="908" y="1427" width="236" height="108" rx="12"/>
+    <text class="name code teal" x="1026" y="1460.5">stdout</text>
+    <text x="1026" y="1490.5">32 raw bytes</text>
+    <text x="1026" y="1517.5">by default</text>
+  </g>
+
+  <g id="conditioner-input">
+    <path class="frame" d="M56 1625H1144"/>
+    <text class="name start" x="56" y="1670">SHA3-256 input layout</text>
+    <text class="small end" x="1144" y="1670">Each field has an 8-byte big-endian length prefix</text>
+    <rect x="56" y="1690" width="154" height="48" rx="6" class="tint collector"/>
+    <text class="code purple" x="133" y="1721">rngx/v2</text>
+    <rect x="222" y="1690" width="150" height="48" rx="6" class="tint collector"/>
+    <text class="code purple" x="297" y="1721">domain</text>
+    <rect x="404" y="1690" width="130" height="48" rx="6" class="node"/>
+    <text class="code" x="469" y="1721">name</text>
+    <rect x="546" y="1690" width="136" height="48" rx="6" class="node"/>
+    <text class="code" x="614" y="1721">group</text>
+    <rect x="694" y="1690" width="118" height="48" rx="6" class="node"/>
+    <text class="code" x="753" y="1721">kind</text>
+    <rect x="824" y="1690" width="146" height="48" rx="6" class="node"/>
+    <text class="code" x="897" y="1721">method</text>
+    <rect x="982" y="1690" width="162" height="48" rx="6" class="node"/>
+    <text class="code" x="1063" y="1721">data</text>
+    <text class="small quiet" x="214" y="1765">Once per digest</text>
+    <text class="small quiet" x="774" y="1765">Repeated for each contributing source</text>
+  </g>
+
+</svg>

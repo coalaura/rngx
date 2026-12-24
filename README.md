@@ -46,6 +46,14 @@ rngx --physical --verbose -n 32 -e base64
 | `--verbose` | `-v` | `false` | Print generation summaries or extended source details on stderr. |
 | `--version` | | `false` | Print the embedded version to stdout and exit. |
 
+## Architecture
+
+<picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/architecture.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/architecture-light.svg">
+    <img alt="rngx architecture and random byte generation pipeline" src=".github/architecture-light.svg">
+</picture>
+
 ## Generation modes
 
 ### Secure mode (default)
