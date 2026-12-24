@@ -16,6 +16,8 @@ Download a prebuilt binary from [GitHub Releases](https://github.com/coalaura/rn
 go build .
 ```
 
+Go embeds the version from Git when building from a tagged checkout. To set it explicitly when building from a source archive, use `go build -ldflags="-X main.version=v1.2.3" .`.
+
 ## Usage
 
 ```sh
@@ -42,6 +44,7 @@ rngx --physical --verbose -n 32 -e base64
 | `--physical` | | `false` | Require qualified physical hardware and complete 2 KiB windows; output SHA3-256 digests without expansion. |
 | `--sources` | | `false` | Probe local sources, report health and assurance on stderr and exit. |
 | `--verbose` | `-v` | `false` | Print generation summaries or extended source details on stderr. |
+| `--version` | | `false` | Print the embedded version to stdout and exit. |
 
 ## Generation modes
 

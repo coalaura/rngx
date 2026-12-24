@@ -334,6 +334,27 @@ func BenchmarkColdStart(b *testing.B) {
 	}
 }
 
+func TestVersion(t *testing.T) {
+	original := version
+
+	t.Cleanup(func() {
+		version = original
+	})
+
+	version = "v1.2.3"
+
+	var output bytes.Buffer
+
+	err := command(&output).Run(t.Context(), []string{"rngx", "--version"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if output.String() != "rngx version v1.2.3\n" {
+		t.Fatalf("unexpected version output: %q", output.String())
+	}
+}
+
 func TestByteCount(t *testing.T) {
 	var output bytes.Buffer
 

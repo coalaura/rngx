@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime/debug"
 
 	"github.com/coalaura/plain/minimal"
 	"github.com/urfave/cli/v3"
@@ -27,7 +28,10 @@ type countingWriter struct {
 	bytes  uint64
 }
 
-var log = minimal.New(minimal.ToStdErr())
+var (
+	log     = minimal.New(minimal.ToStdErr())
+	version string
+)
 
 func (unbufferedWriter) Close() error {
 	return nil
@@ -86,10 +90,20 @@ func command(output io.Writer) *cli.Command {
 				Aliases: []string{"v"},
 				Usage:   "show generation summaries or extended source details on stderr",
 			},
+			&cli.BoolFlag{
+				Name:  "version",
+				Usage: "print the version and exit",
+			},
 		},
 		Action: func(ctx context.Context, command *cli.Command) error {
 			if command.Args().Present() {
 				return errors.New("unexpected argument: use --bytes to specify a byte count")
+			}
+
+			if command.Bool("version") {
+				_, err := fmt.Fprintln(output, command.Name, "version", buildVersion())
+
+				return err
 			}
 
 			count := command.Int64("bytes")
@@ -159,6 +173,19 @@ func command(output io.Writer) *cli.Command {
 			return err
 		},
 	}
+}
+
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info.Main.Version == "" {
+		return "(devel)"
+	}
+
+	return info.Main.Version
 }
 
 func outputEncoder(output io.Writer, encoding string) (io.WriteCloser, error) {
