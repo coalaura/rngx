@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  BUILDER_VERSION: v0.6.0
+  BUILDER_VERSION: v0.6.1
 
 jobs:
   ci:
