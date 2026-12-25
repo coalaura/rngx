@@ -28,6 +28,8 @@ type countingWriter struct {
 	bytes  uint64
 }
 
+type discovery func(context.Context) ([]provider.Source, []provider.DiscoveryIssue)
+
 var (
 	log     = minimal.New(minimal.ToStdErr())
 	version string
@@ -56,13 +58,30 @@ func main() {
 }
 
 func command(output io.Writer) *cli.Command {
+	return commandWithDiscovery(output, provider.DiscoverWithDiagnostics)
+}
+
+func commandWithDiscovery(output io.Writer, discover discovery) *cli.Command {
+	action := func(ctx context.Context, command *cli.Command) error {
+		return run(ctx, command, output, discover)
+	}
+
 	return &cli.Command{
 		Name:            "rngx",
-		Usage:           "Write random bytes to stdout",
+		Usage:           "Generate random bytes or a key pair",
 		Description:     "Secure mode combines OS randomness and SHA3-256 conditioned local samples using HMAC_DRBG-SHA-256. Physical mode depends entirely on the hardware and its drivers. Health checks cannot establish unpredictability.",
 		Writer:          os.Stderr,
 		ErrWriter:       os.Stderr,
 		HideHelpCommand: true,
+		Commands: []*cli.Command{
+			{
+				Name:        "key",
+				Usage:       "Write an unencrypted PKCS#8 private key and SPKI public key",
+				ArgsUsage:   "<algorithm> -o <prefix>",
+				Description: "Algorithms: ed25519, x25519, ecdsa-p256, ecdsa-p384, ecdsa-p521, ml-dsa-44, ml-dsa-65, ml-dsa-87. Encoding: pem (default) or der.",
+				Action:      action,
+			},
+		},
 		Flags: []cli.Flag{
 			&cli.Int64Flag{
 				Name:    "bytes",
@@ -74,8 +93,12 @@ func command(output io.Writer) *cli.Command {
 			&cli.StringFlag{
 				Name:    "encoding",
 				Aliases: []string{"e"},
-				Usage:   "output encoding: raw, hex, base32, base64, or base64url (unpadded)",
-				Value:   "raw",
+				Usage:   "bytes: raw (default), hex, base32, base64, base64url (unpadded); keys: pem (default), der",
+			},
+			&cli.StringFlag{
+				Name:    "output",
+				Aliases: []string{"o"},
+				Usage:   "new output file for bytes, or required filename prefix for keys",
 			},
 			&cli.BoolFlag{
 				Name:  "physical",
@@ -95,84 +118,157 @@ func command(output io.Writer) *cli.Command {
 				Usage: "print the version and exit",
 			},
 		},
-		Action: func(ctx context.Context, command *cli.Command) error {
-			if command.Args().Present() {
-				return errors.New("unexpected argument: use --bytes to specify a byte count")
+		Action: action,
+	}
+}
+
+func run(ctx context.Context, command *cli.Command, output io.Writer, discover discovery) error {
+	var (
+		summary   diagnostics
+		algorithm keyAlgorithm
+		writer    io.WriteCloser
+		err       error
+	)
+
+	key := command.Name == "key"
+	path := command.String("output")
+	encoding := command.String("encoding")
+	count := command.Int64("bytes")
+	physical := command.Bool("physical")
+	verbose := command.Bool("verbose")
+	probe := command.Bool("sources")
+	versionOnly := command.Bool("version")
+
+	if key {
+		if command.IsSet("bytes") || probe || versionOnly {
+			return errors.New("key generation does not accept --bytes, --sources or --version; the algorithm determines key size")
+		}
+
+		if command.NArg() != 1 {
+			return errors.New("expected one algorithm: rngx key <algorithm> -o <prefix>")
+		}
+
+		algorithm, err = findAlgorithm(command.Args().First())
+		if err != nil {
+			return err
+		}
+
+		if path == "" {
+			return errors.New("key generation requires a filename prefix (--output/-o)")
+		}
+
+		if !command.IsSet("encoding") {
+			encoding = "pem"
+		}
+
+		if encoding != "pem" && encoding != "der" {
+			return fmt.Errorf("unsupported key encoding %q (use pem or der)", encoding)
+		}
+
+		summary.algorithm = algorithm.name
+		count = int64(algorithm.size())
+	} else {
+		if command.Args().Present() {
+			return errors.New("unexpected argument: use --bytes to specify a byte count")
+		}
+
+		if command.IsSet("output") && (probe || versionOnly || path == "") {
+			return errors.New("--output requires a filename and cannot be used with --sources or --version")
+		}
+
+		if versionOnly {
+			if probe || physical || command.IsSet("bytes") || command.IsSet("encoding") {
+				return errors.New("--version cannot be combined with source discovery or generation options")
 			}
 
-			if command.Bool("version") {
-				_, err := fmt.Fprintln(output, command.Name, "version", buildVersion())
-
-				return err
-			}
-
-			count := command.Int64("bytes")
-			if count < 0 {
-				return errors.New("byte count must be non-negative")
-			}
-
-			var summary diagnostics
-
-			verbose := command.Bool("verbose")
-			destination := output
-
-			if verbose {
-				summary.stdout.output = output
-				destination = &summary.stdout
-			}
-
-			encoding := command.String("encoding")
-
-			writer, err := outputEncoder(destination, encoding)
-			if err != nil {
-				return err
-			}
-
-			sources, issues := provider.DiscoverWithDiagnostics(ctx)
-			physical := command.Bool("physical")
-
-			if command.Bool("sources") {
-				summary.prepare(sources, verbose)
-				summary.issues = issues
-				results := provider.Collect(ctx, sources)
-				provider.Clear(results)
-
-				for index := range results {
-					summary.report(results[index].Status)
-				}
-
-				summary.inventory(os.Stderr, ctx.Err())
-
-				return ctx.Err()
-			}
-
-			stream := generator.Generator{Sources: sources}
-
-			if verbose {
-				summary.prepare(sources, false)
-				stream.Report = summary.report
-				stream.Consumed = summary.consume
-				stream.Stats = &summary.Stats
-			}
-
-			generate := stream.Secure
-
-			if physical {
-				generate = stream.Physical
-			}
-
-			err = generate(ctx, writer, count)
-			if err == nil {
-				err = writer.Close()
-			}
-
-			if verbose {
-				summary.generation(os.Stderr, physical, count, encoding, err)
-			}
+			_, err = fmt.Fprintln(output, command.Name, "version", buildVersion())
 
 			return err
-		},
+		}
+
+		if count < 0 {
+			return errors.New("byte count must be non-negative")
+		}
+
+		if !command.IsSet("encoding") {
+			encoding = "raw"
+		}
+
+		writer, err = outputEncoder(&summary.destination, encoding)
+		if err != nil {
+			return err
+		}
 	}
+
+	sources, issues := discover(ctx)
+
+	if probe {
+		summary.prepare(sources, verbose)
+		summary.issues = issues
+
+		results := provider.Collect(ctx, sources)
+		provider.Clear(results)
+
+		for index := range results {
+			summary.report(results[index].Status)
+		}
+
+		summary.inventory(os.Stderr, ctx.Err())
+
+		return ctx.Err()
+	}
+
+	stream := generator.Generator{Sources: sources}
+
+	if verbose {
+		summary.prepare(sources, false)
+
+		stream.Report = summary.report
+		stream.Consumed = summary.consume
+		stream.Stats = &summary.Stats
+	}
+
+	request := stream.Request(physical)
+
+	if key {
+		err = algorithm.write(ctx, request.Generate, path, encoding, &summary)
+	} else {
+		summary.destination.output = output
+		summary.file = path != ""
+
+		err = writeBytes(ctx, request.Generate, &summary.destination, path, writer, count)
+	}
+
+	if verbose {
+		summary.generation(os.Stderr, physical, count, encoding, err)
+	}
+
+	return err
+}
+
+func writeBytes(ctx context.Context, draw drawBytes, destination *countingWriter, path string, writer io.WriteCloser, count int64) (err error) {
+	if path != "" {
+		var out outputs
+
+		defer out.finish(&err)
+
+		destination.output, err = out.create(path)
+		if err != nil {
+			return err
+		}
+	}
+
+	err = draw(ctx, writer, count)
+	if err != nil {
+		return err
+	}
+
+	err = writer.Close()
+	if err != nil {
+		return err
+	}
+
+	return ctx.Err()
 }
 
 func buildVersion() string {

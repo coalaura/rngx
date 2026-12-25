@@ -58,7 +58,7 @@ func cpuSources(sources []Source, provenance func() string) []Source {
 	}
 
 	random := features&(1<<30) != 0 && cpu.X86.HasRDRAND
-	evidence := "ineligible"
+	seed := Source{Name: "rdseed", Group: group, Kind: kind, Origin: origin, Evidence: "unsupported", Exclusion: reason, Read: instruction(supported && !broken, rdseed)}
 
 	if reason == "" {
 		vendor := "AuthenticAMD"
@@ -67,13 +67,12 @@ func cpuSources(sources []Source, provenance func() string) []Source {
 			vendor = "GenuineIntel"
 		}
 
-		evidence = seedEvidence(seedRecords[:], vendor, signature, processorBrand())
+		seed.identifySeed(vendor, signature, processorBrand())
 	}
 
-	return append(sources,
-		Source{Name: "rdseed", Group: group, Kind: kind, Origin: origin, Evidence: evidence, Exclusion: reason, Read: instruction(supported && !broken, rdseed)},
-		Source{Name: "rdrand", Group: group, Kind: Generated, Exclusion: "DRBG output", Read: instruction(random, rdrand)},
-	)
+	generated := Source{Name: "rdrand", Group: group, Kind: Generated, Exclusion: "DRBG output", Read: instruction(random, rdrand)}
+
+	return append(sources, seed, generated)
 }
 
 func cpuHost(features uint32, query func(uint32) (uint32, uint32, uint32, uint32), provenance func() string) string {

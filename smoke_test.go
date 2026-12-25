@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -100,6 +103,30 @@ func TestCLISmoke(t *testing.T) {
 	if probe.code != 0 || len(probe.output) != 0 || !strings.Contains(probe.log, "Probe only:") || !strings.Contains(probe.log, "Assurance") {
 		t.Fatal("incorrect source diagnostics")
 	}
+
+	prefix := filepath.Join(t.TempDir(), "signing")
+
+	pair := run("-v", "-e", "der", "key", "ed25519", "-o", prefix)
+	if pair.code != 0 || len(pair.output) != 0 || !strings.Contains(pair.log, "Key algorithm: ed25519") {
+		t.Fatal("key generation failed")
+	}
+
+	checkPermissions(t, prefix+".der")
+	private := readKey(t, prefix+".der", "PRIVATE KEY", "der")
+	public := readKey(t, prefix+".pub.der", "PUBLIC KEY", "der")
+
+	_, err = x509.ParsePKCS8PrivateKey(private)
+	if err != nil || !strings.Contains(pair.log, fmt.Sprintf("%x", sha256.Sum256(public))) {
+		t.Fatal("invalid private key or public fingerprint")
+	}
+
+	existing := run("key", "ed25519", "-e", "der", "-o", prefix)
+	if existing.code != 1 || len(existing.output) != 0 {
+		t.Fatal("key overwrite attempt succeeded")
+	}
+
+	checkContents(t, prefix+".der", private)
+	checkContents(t, prefix+".pub.der", public)
 
 	invalid := [][]string{{"--bytes", "-1"}, {"--encoding", "invalid"}, {"unexpected"}}
 

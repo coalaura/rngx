@@ -30,11 +30,22 @@ type Generator struct {
 	registry *provider.Registry
 }
 
+// Request keeps one selection and assurance floor across all draws,
+// including rejected private scalars.
+type Request struct {
+	generator Generator
+	physical  bool
+	policy    provider.PhysicalPolicy
+	sources   []provider.Source
+	previous  int
+	reasons   []string
+}
+
 // Stats describes one request. OutputBytes counts writes before encoding.
 type Stats struct {
-	ConsumedBytes, OSSeedBytes, OutputBytes uint64
-	Minimum                                 provider.Assurance
-	BoundBits, ContributorLosses            int
+	ConsumedBytes, OSSeedBytes, OutputBytes  uint64
+	Minimum                                  provider.Assurance
+	BoundBits, BoundBytes, ContributorLosses int
 }
 
 var (
@@ -45,27 +56,35 @@ var (
 )
 
 func (generator Generator) Secure(ctx context.Context, output io.Writer, count int64) error {
-	return generator.expand(ctx, output, count, rand.Reader)
+	return generator.Request(false).Generate(ctx, output, count)
 }
 
-// Physical drops failed sources for the rest of the request. An accepted
-// window belongs to this request only; never cache leftovers for later.
 func (generator Generator) Physical(ctx context.Context, output io.Writer, count int64) error {
+	return generator.Request(true).Generate(ctx, output, count)
+}
+
+func (generator Generator) Request(physical bool) *Request {
 	if generator.Stats != nil {
 		*generator.Stats = Stats{}
 	}
 
-	if count <= 0 {
-		return nil
-	}
+	return &Request{generator: generator, physical: physical}
+}
 
-	sources := make([]provider.Source, 0, len(generator.Sources))
+func (request *Request) candidates() error {
+	generator := request.generator
 
-	var reasons []string
+	request.sources = make([]provider.Source, 0, len(generator.Sources))
 
 	for _, source := range generator.Sources {
 		if source.PhysicalCandidate() {
-			sources = append(sources, source)
+			if source.InputSize() == 0 {
+				request.sources = nil
+
+				return fmt.Errorf("%w: %s: unsupported conditioning requirement", ErrNoPhysical, source.Name)
+			}
+
+			request.sources = append(request.sources, source.ForPhysical())
 
 			continue
 		}
@@ -76,7 +95,7 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 				reason = "unqualified physical provenance"
 			}
 
-			reasons = append(reasons, source.Name+": "+reason)
+			request.reasons = append(request.reasons, source.Name+": "+reason)
 
 			if generator.Report != nil {
 				generator.Report(provider.Status{Source: source, Err: ErrExcluded})
@@ -85,32 +104,53 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 	}
 
 	if runtime.GOARCH == "arm64" && runtime.GOOS != "linux" {
-		reasons = append(reasons, "no verified direct ARM64 hardware seed interface on "+runtime.GOOS)
+		request.reasons = append(request.reasons, "no verified direct ARM64 hardware seed interface on "+runtime.GOOS)
 	}
 
-	var (
-		policy   provider.PhysicalPolicy
-		previous int
-	)
+	return nil
+}
+
+func (request *Request) Generate(ctx context.Context, output io.Writer, count int64) error {
+	if count <= 0 {
+		return nil
+	}
+
+	generator := request.generator
+
+	if !request.physical {
+		return generator.expand(ctx, output, count, rand.Reader)
+	}
+
+	if request.sources == nil {
+		err := request.candidates()
+		if err != nil {
+			return err
+		}
+	}
 
 	for count > 0 {
-		results := generator.registry.Collect(ctx, sources)
+		results := generator.registry.Collect(ctx, request.sources)
 
-		window, selectionErr := policy.Select(results)
-		if generator.Stats != nil && previous > window.Contributors {
-			generator.Stats.ContributorLosses += previous - window.Contributors
+		window, selectionErr := request.policy.Select(results)
+		if generator.Stats != nil && request.previous > window.Contributors {
+			generator.Stats.ContributorLosses += request.previous - window.Contributors
 		}
 
-		previous = window.Contributors
-		sources = sources[:0]
+		request.previous = window.Contributors
+		request.sources = request.sources[:0]
+
+		length := count
 
 		for index := range results {
 			result := &results[index]
 
 			if result.Err != nil {
-				reasons = append(reasons, result.Source.Name+": "+result.Err.Error())
+				request.reasons = append(request.reasons, result.Source.Name+": "+result.Err.Error())
 			} else {
-				sources = append(sources, result.Source)
+				request.sources = append(request.sources, result.Source)
+
+				blocks := len(result.Data) / result.Source.InputSize()
+				length = min(length, int64(blocks)*32)
 			}
 
 			if generator.Report != nil {
@@ -124,12 +164,10 @@ func (generator Generator) Physical(ctx context.Context, output io.Writer, count
 				return err
 			}
 
-			reasons = append(reasons, selectionErr.Error())
+			request.reasons = append(request.reasons, selectionErr.Error())
 
-			return fmt.Errorf("%w: %s", ErrNoPhysical, strings.Join(reasons, "; "))
+			return fmt.Errorf("%w: %s", ErrNoPhysical, strings.Join(request.reasons, "; "))
 		}
-
-		length := min(count, provider.WindowBytes/provider.InputBytes*32)
 
 		err := generator.writeWindow(ctx, output, length, results, window)
 		if err != nil {
@@ -148,7 +186,7 @@ func (generator Generator) writeWindow(ctx context.Context, output io.Writer, co
 	var block [32]byte
 
 	for count > 0 {
-		generator.condition(block[:], "physical", results, provider.InputBytes)
+		generator.condition(block[:], "physical", results)
 
 		length := min(count, int64(len(block)))
 
@@ -181,7 +219,7 @@ func (generator Generator) seed(ctx context.Context, state *drbg, random io.Read
 	}
 
 	results := generator.registry.Collect(ctx, generator.Sources)
-	generator.condition(material[seedSize:], domain, results, 0)
+	generator.condition(material[seedSize:], domain, results)
 
 	if generator.Report != nil {
 		for index := range results {
@@ -215,10 +253,6 @@ func (generator Generator) seed(ctx context.Context, state *drbg, random io.Read
 }
 
 func (generator Generator) expand(ctx context.Context, output io.Writer, count int64, random io.Reader) error {
-	if generator.Stats != nil {
-		*generator.Stats = Stats{}
-	}
-
 	if count <= 0 {
 		return nil
 	}
@@ -315,7 +349,7 @@ func readSeed(ctx context.Context, random io.Reader, output []byte) error {
 // Consume one fresh slice per source, or the whole record for seeding.
 // Each field is prefixed by its byte length;
 // a group identifies possible dependencies, never additive entropy credit.
-func (generator Generator) condition(output []byte, domain string, results []provider.Result, take int) {
+func (generator Generator) condition(output []byte, domain string, results []provider.Result) {
 	digest := sha3.New256()
 	defer digest.Reset()
 
@@ -344,8 +378,8 @@ func (generator Generator) condition(output []byte, domain string, results []pro
 
 		data := result.Data
 
-		if take > 0 {
-			data = data[:take]
+		if domain == "physical" {
+			data = data[:result.Source.InputSize()]
 		}
 
 		field(data)
@@ -376,6 +410,7 @@ func (generator Generator) write(output io.Writer, data []byte, window provider.
 		if stats.Minimum == "" || window.BoundBits < stats.BoundBits {
 			stats.Minimum = window.Level
 			stats.BoundBits = window.BoundBits
+			stats.BoundBytes = window.BoundBytes
 		}
 	}
 

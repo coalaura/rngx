@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	EvidenceVersion = "v2"
+	EvidenceVersion = "v3"
 	uncertainHost   = "inconclusive host provenance"
 	virtualHost     = "virtualization detected"
 
@@ -18,8 +18,10 @@ const (
 	NativeSeed Provenance = "Intel/AMD RDSEEDQ, no detected hypervisor"
 	SoCSeed    Provenance = "exclusive Linux stm32-rng, platform binding"
 
-	InputBytes = 128
-	TargetBits = 256 + 64
+	InputBytes      = 128
+	TargetBits      = 256 + 64
+	microbitsPerBit = 1_000_000
+	maxInputBytes   = 1 << 20 // Reject unstageable claims; never clamp a rate.
 )
 
 type Assurance string
@@ -36,17 +38,89 @@ type PhysicalPolicy struct {
 type WindowAssurance struct {
 	Level        Assurance
 	BoundBits    int
+	BoundBytes   int
 	Contributors int
 }
 
-// Requires evidence for EACH fresh InputBytes slice, conditional on prior
-// output and potentially correlated inputs. No discovered path has this yet.
+// Only install after verifying identity, reuse, environment and acquisition.
+// A fixed bound covers one InputBytes slice and must never be multiplied.
+// A rate requires an explicit conditional guarantee for each successive
+// unit given prior outputs and other inputs. No current path has one.
 type entropyBound struct {
 	reference string
 	bits      int
+	rate      entropyRate
+}
+
+type entropyRate struct {
+	unitBytes int
+	microbits int64
 }
 
 var ErrGroupSelected = errors.New("dependency group already selected")
+
+func (rate entropyRate) size(minimum int) (int, int) {
+	if rate.unitBytes < 1 || rate.unitBytes > maxInputBytes || rate.microbits < 1 || rate.microbits > int64(rate.unitBytes)*8*microbitsPerBit {
+		return 0, 0
+	}
+
+	// Round up to complete units without rounding a fractional bound up.
+	units := 1 + (TargetBits*microbitsPerBit-1)/rate.microbits
+	units = max(units, int64(1+(minimum-1)/rate.unitBytes))
+
+	if units > maxInputBytes/int64(rate.unitBytes) {
+		return 0, 0
+	}
+
+	return int(units) * rate.unitBytes, int(units * rate.microbits / microbitsPerBit)
+}
+
+func (source Source) conditioning() (int, int) {
+	minimum := max(InputBytes, source.MinimumInput)
+	if minimum > maxInputBytes {
+		return 0, 0
+	}
+
+	bound := source.bound
+	if bound == nil {
+		return minimum, 0
+	}
+
+	if bound.rate != (entropyRate{}) {
+		size, bits := bound.rate.size(minimum)
+
+		if bound.reference == "" {
+			return size, 0
+		}
+
+		return size, bits
+	}
+
+	if bound.reference != "" && bound.bits >= TargetBits && bound.bits <= InputBytes*8 {
+		return minimum, bound.bits
+	}
+
+	return minimum, 0
+}
+
+func (source Source) InputSize() int {
+	size, _ := source.conditioning()
+
+	return size
+}
+
+func (source Source) DocumentedBound() string {
+	return source.documented
+}
+
+// ForPhysical changes only the request copy. Probes and secure-mode
+// personalization continue to sample a single window.
+func (source Source) ForPhysical() Source {
+	size := source.InputSize()
+	source.stageBytes = ((size + WindowBytes - 1) / WindowBytes) * WindowBytes
+
+	return source
+}
 
 func (source Source) Provenance() Provenance {
 	if source.Origin != "" {
@@ -76,7 +150,7 @@ func (status Status) Assurance() Assurance {
 		return Rejected
 	}
 
-	if status.Source.Kind != Observation && status.FreshBytes != WindowBytes {
+	if status.Source.Kind != Observation && status.FreshBytes != max(WindowBytes, status.Source.stageBytes) {
 		return Rejected
 	}
 
@@ -84,8 +158,12 @@ func (status Status) Assurance() Assurance {
 		return AssuranceSupplemental
 	}
 
-	bound := status.Source.bound
-	if bound != nil && bound.reference != "" && bound.bits >= TargetBits && bound.bits <= InputBytes*8 {
+	size, bits := status.Source.conditioning()
+	if size == 0 {
+		return Rejected
+	}
+
+	if status.FreshBytes >= size && bits >= TargetBits {
 		return Validated
 	}
 
@@ -94,7 +172,9 @@ func (status Status) Assurance() Assurance {
 
 func (status Status) EntropyBits() int {
 	if status.Assurance() == Validated {
-		return status.Source.bound.bits
+		_, bits := status.Source.conditioning()
+
+		return bits
 	}
 
 	return 0
@@ -116,7 +196,7 @@ func (policy *PhysicalPolicy) Select(results []Result) (WindowAssurance, error) 
 		}
 
 		level := result.Assurance()
-		if len(result.Data) != WindowBytes || (level != Qualified && level != Validated) {
+		if len(result.Data) != result.FreshBytes || len(result.Data) < result.Source.InputSize() || (level != Qualified && level != Validated) {
 			result.Err = errors.New("incomplete or unqualified window")
 
 			continue
@@ -148,6 +228,10 @@ func (policy *PhysicalPolicy) Select(results []Result) (WindowAssurance, error) 
 		if window.Level == Rejected || result.EntropyBits() > window.BoundBits {
 			window.Level = result.Assurance()
 			window.BoundBits = result.EntropyBits()
+
+			if window.BoundBits > 0 {
+				window.BoundBytes = result.Source.InputSize()
+			}
 		}
 	}
 

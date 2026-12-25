@@ -152,7 +152,7 @@ func TestSeedFraming(t *testing.T) {
 
 			var digest [32]byte
 
-			Generator{}.condition(digest[:], domain, results, 0)
+			Generator{}.condition(digest[:], domain, results)
 
 			checkHex(t, digest[:], answers[index])
 		}

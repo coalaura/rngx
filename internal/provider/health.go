@@ -155,7 +155,7 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 	}
 
 	result.Method = "hardware bytes"
-	result.Data = make([]byte, WindowBytes)
+	result.Data = make([]byte, max(WindowBytes, source.stageBytes))
 
 	// An interrupted window stays in the continuous tests. Finish it into
 	// scratch space, discard even its healthy suffix, then start aligned.
@@ -169,7 +169,16 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 		}
 	}
 
-	return state.readWindow(ctx, result, result.Data)
+	// Hold the source reservation across the entire input. Each complete
+	// window advances the same replay and continuous health histories.
+	for offset := 0; offset < len(result.Data); offset += WindowBytes {
+		err := state.readWindow(ctx, result, result.Data[offset:offset+WindowBytes])
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (state *history) readWindow(ctx context.Context, result *Result, data []byte) error {

@@ -3,9 +3,88 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/sha512"
 	"strings"
 	"testing"
 )
+
+func TestConditionalRate(t *testing.T) {
+	rates := []entropyRate{
+		{unitBytes: 16, microbits: 1_312_210},
+		{unitBytes: 16, microbits: 1_000_000},
+		{unitBytes: 4, microbits: 29_000_000},
+		{unitBytes: 3, microbits: 20_000_000},
+		{unitBytes: 1, microbits: 8_000_001},
+		{unitBytes: 16, microbits: 1},
+		{unitBytes: 16, microbits: -1},
+		{unitBytes: 4096, microbits: 320_000_000},
+	}
+
+	expected := []int{3904, 5120, 128, 129, 0, 0, 0, 4096}
+
+	for index, rate := range rates {
+		size, bits := rate.size(InputBytes)
+		if size != expected[index] || size > 0 && (bits < TargetBits || size%rate.unitBytes != 0) {
+			t.Fatalf("%+v: %d bytes, %d bits", rate, size, bits)
+		}
+	}
+
+	source := Source{bound: &entropyBound{rate: rates[0]}}
+
+	size, bits := source.conditioning()
+	if size != 3904 || bits != 0 {
+		t.Fatal("unreferenced rate reduced input or received credit")
+	}
+}
+
+func TestAdaptiveAssuranceFloor(t *testing.T) {
+	var (
+		policy   PhysicalPolicy
+		registry Registry
+		calls    byte
+	)
+
+	read := func(_ context.Context, batch *Batch) error {
+		calls++
+		*batch = sha512.Sum512([]byte{calls})
+
+		if calls == 128 {
+			return ErrUnavailable
+		}
+
+		return nil
+	}
+
+	rate := entropyRate{unitBytes: 16, microbits: 1_312_210}
+	bound := &entropyBound{reference: "conditional fixture", rate: rate}
+	strong := Source{Name: "large", Kind: Physical, Group: "one", Origin: NativeSeed, Read: read, bound: bound}
+	weak := Source{Name: "small", Kind: Physical, Group: "two", Origin: NativeSeed, Read: read}
+	status := Status{Source: strong, FreshBytes: WindowBytes}
+
+	if status.Assurance() != Qualified || status.EntropyBits() != 0 {
+		t.Fatal("single probe window received multi-window credit")
+	}
+
+	sources := []Source{strong.ForPhysical()}
+
+	for attempt := range 2 {
+		results := registry.Collect(t.Context(), sources)
+		other := Status{Source: weak, FreshBytes: WindowBytes}
+		results = append(results, Result{Status: other, Data: make([]byte, WindowBytes)})
+
+		window, err := policy.Select(results)
+
+		if attempt == 0 {
+			if err != nil || window.Level != Validated || window.BoundBits != 320 || window.BoundBytes != 3904 || window.Contributors != 2 || calls != 64 {
+				t.Fatalf("initial draw: %+v, %v", window, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "required Validated") || results[0].Data != nil || results[1].Data != nil {
+			t.Fatalf("partial second draw lowered assurance: %v", err)
+		}
+
+		Clear(results)
+	}
+}
 
 func TestPhysicalPolicy(t *testing.T) {
 	fixture := func(name, group string, bits int) Result {

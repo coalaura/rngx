@@ -13,7 +13,10 @@ import (
 
 type diagnostics struct {
 	generator.Stats
-	stdout              countingWriter
+	destination         countingWriter
+	file                bool
+	algorithm           string
+	fingerprint         [32]byte
 	aliases             provider.Aliases
 	rows                map[string]*sourceRow
 	ordered             []*sourceRow
@@ -31,6 +34,8 @@ type sourceRow struct {
 	inputs, consumed     uint64
 	active               bool
 	group, evidence      string
+	documented           string
+	inputSize            int
 	provenance           provider.Provenance
 	duration             time.Duration
 }
@@ -61,7 +66,6 @@ func (summary *diagnostics) prepare(sources []provider.Source, detailed bool) {
 		}
 
 		row.provenance = source.ProvenanceLabel()
-		row.evidence = source.EvidenceLabel()
 	}
 }
 
@@ -76,7 +80,15 @@ func (summary *diagnostics) row(source provider.Source) *sourceRow {
 	}
 
 	alias := summary.aliases.Name(source.Name, source.Group)
+
 	row = &sourceRow{name: friendlyName(alias), family: familyName(source.Group), exclusion: source.ExclusionReason()}
+	row.evidence = source.EvidenceLabel()
+	row.documented = source.DocumentedBound()
+
+	if source.PhysicalCandidate() {
+		row.inputSize = source.InputSize()
+	}
+
 	summary.rows[source.Name] = row
 	summary.ordered = append(summary.ordered, row)
 
@@ -175,9 +187,7 @@ func (summary *diagnostics) inventory(output io.Writer, err error) {
 				fmt.Fprintf(output, "    Dependency group: %s. Acquisition: %s.\n", row.group, row.duration)
 				fmt.Fprintf(output, "    Provenance: %s.\n", row.provenance)
 
-				if row.evidence != "" {
-					fmt.Fprintf(output, "    Hardware evidence (%s): %s.\n", provider.EvidenceVersion, row.evidence)
-				}
+				row.hardware(output)
 			}
 		}
 	}
@@ -199,8 +209,32 @@ func (summary *diagnostics) inventory(output io.Writer, err error) {
 	fmt.Fprintf(output, "\n%s: %d of %d passed, %d eligible for physical mode.\n", status, passed, len(summary.rows), eligible)
 }
 
+func (row *sourceRow) hardware(output io.Writer) {
+	if row.evidence != "" {
+		fmt.Fprintf(output, "    Hardware evidence (%s): %s.\n", provider.EvidenceVersion, row.evidence)
+	}
+
+	if row.documented != "" {
+		fmt.Fprintf(output, "    Documented bound: %s.\n", row.documented)
+	}
+
+	if row.inputSize > 0 {
+		fmt.Fprintf(output, "    Physical input: %d B per 32 B block", row.inputSize)
+
+		if row.latest != provider.Validated {
+			fmt.Fprint(output, "; entropy unverified")
+		}
+
+		fmt.Fprintln(output, ".")
+	}
+}
+
 func (summary *diagnostics) generation(output io.Writer, physical bool, count int64, encoding string, err error) {
 	losses := summary.losses
+
+	if summary.algorithm != "" {
+		fmt.Fprintf(output, "Key algorithm: %s. Encoding: %s.\n", summary.algorithm, encoding)
+	}
 
 	if physical {
 		losses = summary.ContributorLosses
@@ -215,13 +249,13 @@ func (summary *diagnostics) generation(output io.Writer, physical bool, count in
 			minimum = "none"
 			bound = "none"
 		case provider.Validated:
-			bound = fmt.Sprintf(">= %d bits per %d B", summary.BoundBits, provider.InputBytes)
+			bound = fmt.Sprintf(">= %d bits per %d B", summary.BoundBits, max(summary.BoundBytes, provider.InputBytes))
 		}
 
 		fmt.Fprintf(output, "Minimum output assurance: %s. Input bound: %s (target: %d bits).\n", minimum, bound, provider.TargetBits)
 	} else {
 		fmt.Fprintf(output, "Secure generation: %d B, %s (HMAC_DRBG-SHA-256)\n", count, encoding)
-		fmt.Fprintf(output, "OS seed: %d B. Local input: SHA3-256, entropy unverified.\n", summary.OSSeedBytes)
+		fmt.Fprintf(output, "OS seed: %d B. Assurance: OS CSPRNG required. Local input: SHA3-256, entropy unverified.\n", summary.OSSeedBytes)
 	}
 
 	contributors := 0
@@ -238,6 +272,8 @@ func (summary *diagnostics) generation(output io.Writer, physical bool, count in
 		contributors++
 
 		fmt.Fprintf(output, "  %-24s %7d %12d  %-13s %s\n", row.name, row.inputs, row.consumed, row.contributed, row.health)
+
+		row.hardware(output)
 	}
 
 	status := "Success"
@@ -248,7 +284,24 @@ func (summary *diagnostics) generation(output io.Writer, physical bool, count in
 
 	fmt.Fprintf(output, "\nLocal contributors: %d, consumed: %d B, contributor losses: %d\n", contributors, summary.ConsumedBytes, losses)
 	fmt.Fprintf(output, "Source checks: %d accepted, %d rejected. Hardware acquired: %d B, local collected: %d B.\n", summary.accepted, summary.rejected, summary.acquired, summary.collected)
-	fmt.Fprintf(output, "%s: %d B before encoding, %d B written to stdout.\n", status, summary.OutputBytes, summary.stdout.bytes)
+
+	if summary.algorithm != "" {
+		fmt.Fprintf(output, "%s: %d B drawn for key generation.\n", status, summary.OutputBytes)
+
+		if err == nil {
+			fmt.Fprintf(output, "Public key fingerprint (SHA-256, SPKI): %x\n", summary.fingerprint)
+		}
+
+		return
+	}
+
+	destination := "stdout"
+
+	if summary.file {
+		destination = "file"
+	}
+
+	fmt.Fprintf(output, "%s: %d B before encoding, %d B written to %s.\n", status, summary.OutputBytes, summary.destination.bytes, destination)
 }
 
 func familyName(group string) string {

@@ -30,21 +30,24 @@ type Kind string
 // Name is a stable process-local identity. Group denotes possible sharing,
 // never a guarantee that different groups are independent.
 type Source struct {
-	Name      string
-	Group     string
-	Kind      Kind
-	Origin    Provenance
-	Evidence  string // Diagnostic only. Never an entropyBound.
-	bound     *entropyBound
-	Exclusion string // Why this hardware path cannot supply direct physical output.
-	Read      func(context.Context, *Batch) error
-	observe   func(context.Context, *Result) error
-	working   *workingSet
-	disabled  error
-	nextPoll  func() time.Time
-	pollKey   string
-	burst     *activity
-	lanes     []string
+	Name         string
+	Group        string
+	Kind         Kind
+	Origin       Provenance
+	Evidence     string // Diagnostic only. Never an entropyBound.
+	documented   string
+	MinimumInput int // Extra physical input requirement; confers no entropy credit.
+	stageBytes   int
+	bound        *entropyBound
+	Exclusion    string // Why this hardware path cannot supply direct physical output.
+	Read         func(context.Context, *Batch) error
+	observe      func(context.Context, *Result) error
+	working      *workingSet
+	disabled     error
+	nextPoll     func() time.Time
+	pollKey      string
+	burst        *activity
+	lanes        []string
 }
 
 // Batch is one hardware transaction unit. Observations use variable records.

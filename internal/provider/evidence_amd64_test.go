@@ -9,6 +9,12 @@ type identityFixture struct {
 	want      string
 }
 
+func seedEvidence(records []seedRecord, vendor string, signature uint32, brand string) string {
+	label, _ := matchSeed(vendor, signature, brand, records)
+
+	return label
+}
+
 func TestHypervisorInterface(t *testing.T) {
 	var privileges uint32
 
@@ -96,6 +102,57 @@ func TestSeedEvidence(t *testing.T) {
 
 		if seedEvidence([]seedRecord{record, record}, record.vendor, record.signature, brand) != "ambiguous" {
 			t.Fatal("ambiguous identity matched")
+		}
+	}
+}
+
+func TestSeedApplicability(t *testing.T) {
+	expected := [...]int{3904, 3904, 4784, 6432, 7808, 3152, 4976, 3872}
+
+	for index := range e27Records {
+		record := &e27Records[index]
+
+		source := Source{Name: "rdseed", Group: "cpu-rng", Kind: Physical, Origin: NativeSeed, Read: instruction(true, rdseed)}
+		source.identifySeed(record.vendor, record.signature, record.brand)
+
+		staged := source.ForPhysical()
+		status := Status{Source: staged, FreshBytes: staged.stageBytes}
+
+		if source.InputSize() != expected[index] || staged.stageBytes%WindowBytes != 0 || staged.stageBytes < source.InputSize() {
+			t.Errorf("%s: wrong staged size %d for %d", record.design, staged.stageBytes, source.InputSize())
+		}
+
+		if source.EvidenceLabel() != "E27:exact/unsupported-pairing" || status.Assurance() != Qualified || status.EntropyBits() != 0 {
+			t.Fatal("paired RDSEEDQ calls cannot prove intact conditioner output")
+		}
+
+		if record.reuse != "open" || record.conditions == "" || record.errata == "" || source.DocumentedBound() == "" || record.certificate != certBase+"27" {
+			t.Fatal("missing E27 evidence")
+		}
+
+		label, duplicate := matchSeed(record.vendor, record.signature, record.brand, e27Records[:], e27Records[:])
+		if label != "ambiguous" || duplicate != nil {
+			t.Fatal("duplicate identity applied")
+		}
+
+		label, partial := matchSeed(record.vendor, record.signature+1, record.brand, e27Records[:])
+		if label != "unknown" || partial != nil {
+			t.Fatal("wrong stepping matched")
+		}
+	}
+
+	for index := range seedRecords {
+		record := &seedRecords[index]
+		if record.signature == 0 {
+			continue
+		}
+
+		var source Source
+
+		source.identifySeed(record.vendor, record.signature, record.brand)
+
+		if source.EvidenceLabel() != record.label || record.reuse == "" || source.InputSize() != InputBytes || source.bound != nil || source.DocumentedBound() == "" {
+			t.Fatal("inapplicable certificate", record.label)
 		}
 	}
 }

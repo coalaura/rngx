@@ -26,8 +26,12 @@ func NewAliases(sources []Source) Aliases {
 
 func (source Source) EvidenceLabel() string {
 	switch source.Evidence {
-	case "unknown", "ambiguous", "ineligible", "E183:related/r32-only", "E293:related/restricted":
+	case "unknown", "ambiguous", "ineligible", "unsupported", "E27:exact/unsupported-pairing", "E183:related/r32-only", "E232:related/die-unverified", "E293:related/restricted":
 		return source.Evidence
+	}
+
+	if source.PhysicalCandidate() {
+		return "unknown"
 	}
 
 	return ""
