@@ -40,6 +40,7 @@ type rawSeries struct {
 	Alias             string
 	Collector         string
 	Role              string
+	DeliverySpacing   bool // Snapshot completions use a different clock from the conditioned interval.
 	Baselines         int
 	WorkloadBaselines int
 	Idle              int
@@ -677,26 +678,21 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 							return
 						}
 
-						var interval time.Duration
+						// Only two completed polls in this window can supply a delta.
+						interval := result.acquisitionInterval
+						baseline = reset || start.IsZero() || interval <= 0 || interval > elapsed || origin.IsZero()
 
 						if !start.IsZero() {
-							interval = end.Sub(start)
-
-							// Poll timing describes the schedule; neither diagnostic
-							// lane inherits a counter's acceptance token.
-							tap.lanes[0].offer(elapsed, int64(interval))
-
-							if source.burst.snapshot != nil {
-								interval = result.acquisitionInterval
+							// Ordinary spacing is in the record's timing prefix. Snapshot
+							// delivery spacing and read latency are diagnostic only.
+							if baseline || source.burst.snapshot != nil {
+								tap.lanes[0].offer(elapsed, int64(end.Sub(start)))
+							} else {
+								offer(&tap.lanes[0], elapsed, int64(interval), 0)
 							}
 						}
 
-						// Read latency is diagnostic only. Snapshot spacing in the
-						// production record uses the provider clock, not delivery time.
 						tap.lanes[1].offer(elapsed, int64(latency))
-
-						// Only two completed polls in this window can supply a delta.
-						baseline = reset || interval <= 0 || interval > elapsed || origin.IsZero()
 
 						if source.burst.gauge {
 							// A later rejection does not roll back the probe's baseline.
@@ -906,6 +902,7 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 				switch lane {
 				case 0:
 					trial.Role = "poll spacing"
+					trial.DeliverySpacing = result.Source.burst.snapshot != nil
 				case 1:
 					trial.Role = "read latency"
 				default:
@@ -1332,12 +1329,13 @@ func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 		item := tap.stream[position]
 		tap.stream[position] = reading{}
 
-		if bit >= 0 && item.accepted != nil {
-			trial.Accepted[position] = *item.accepted&(1<<bit) != 0
+		if item.accepted != nil {
+			// A nonzero token commits the timing prefix even when every
+			// counter was omitted. Only counter lanes have mask bits.
+			committed := *item.accepted != 0
+			trial.Accepted[position] = committed && (bit < 0 || *item.accepted&(1<<bit) != 0)
 
-			// A zero token was never committed. Committed tokens retain
-			// their upper bits even when every counter lane was omitted.
-			if *item.accepted != 0 && !trial.Accepted[position] {
+			if committed && !trial.Accepted[position] {
 				trial.Omitted++
 			}
 		} else if position < len(tap.hardware) {

@@ -258,7 +258,21 @@ func TestAssessmentGaugeInputs(t *testing.T) {
 				t.Fatal("collector history differs across lanes", index, collector)
 			}
 
-			if index < 2 {
+			if index == 0 {
+				if row.Samples != len(raw.Values)-1 || row.Acceptance != "partial" || row.AcceptedSamples != len(accepted.Values) || row.OmittedSamples != 0 {
+					t.Fatal("spacing did not follow accepted records", row)
+				}
+
+				for position, spacing := range trial.Values {
+					if trial.Accepted[position] != raw.Accepted[position+1] || spacing != int64(raw.Times[position+1]-raw.Times[position]) {
+						t.Fatal("misattributed spacing across rejected burst", position)
+					}
+				}
+
+				continue
+			}
+
+			if index == 1 {
 				if row.Acceptance != "diagnostic only" || row.AcceptedSamples != 0 || len(trial.acceptedOnly().Values) != 0 {
 					t.Fatal("diagnostic input", index, row)
 				}
@@ -291,6 +305,45 @@ func TestAssessmentGaugeInputs(t *testing.T) {
 			if value != want || value >= 0 || accepted.Times[index] != raw.Times[position] {
 				t.Fatalf("poll %d: got %d, want signed input %d at its acquisition time", position, value, want)
 			}
+		}
+	})
+}
+
+func TestAssessmentSpacingWithoutCounters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		probe := activity{name: "constant-deltas", labels: []string{"count"}}
+		source := probe.source()
+		polls := 0
+
+		source.observe = func(ctx context.Context, result *Result) error {
+			polls++
+			result.traceAt = time.Now()
+			err := probe.update(result, counters{uint64(polls)}, result.traceAt)
+
+			// Trace one more poll, but never deliver it to the receiver.
+			if polls > maxPolls {
+				<-ctx.Done()
+
+				return ctx.Err()
+			}
+
+			return err
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+
+		series := assess(ctx, []Source{source})
+		spacing := &series[0]
+		counter := describe(&series[2], nil)
+
+		if counter.Acceptance != "omitted" || counter.OmittedSamples != maxPolls-1 || counter.AcceptedSamples != 0 {
+			t.Fatal("expected fully compacted burst", counter)
+		}
+
+		row := describe(spacing, nil)
+		if row.Samples != maxPolls || row.AcceptedSamples != maxPolls-1 || row.OmittedSamples != 0 || spacing.Accepted[maxPolls-1] {
+			t.Fatal("lost timing prefix or accepted uncommitted poll", row, spacing.Accepted)
 		}
 	})
 }
@@ -398,6 +451,11 @@ func TestAssessmentCounterWindows(t *testing.T) {
 				t.Fatalf("window %d: %d polls, %d deltas, %d intervals", window, polls, len(lane.Values), len(lane.Intervals))
 			}
 
+			spacing := &series[0]
+			if len(spacing.Values) != polls-3 || !spacing.Accepted[0] || spacing.Accepted[1] || spacing.Accepted[2] || !spacing.Accepted[3] {
+				t.Fatal("idle or reset poll changed spacing acceptance", spacing.Accepted)
+			}
+
 			for index, delta := range lane.Values {
 				interval := lane.Intervals[index]
 				want := int64(interval)
@@ -503,7 +561,19 @@ func TestSnapshotAssessment(t *testing.T) {
 			t.Fatal(polls, len(raw.Values), len(accepted.Values), time.Since(start))
 		}
 
+		delivery := &series[0]
+		row := describe(delivery, nil)
+		peer := rawSeries{Base: "other", Schedule: "activity", Role: "poll spacing"}
+
+		if row.Acceptance != "diagnostic only" || row.AcceptedSamples != 0 || row.Samples != len(raw.Values) || comparablePair(delivery, &peer) {
+			t.Fatal("snapshot delivery entered input analysis", row)
+		}
+
 		for index, value := range raw.Values {
+			if delivery.Accepted[index] || delivery.Times[index] != raw.Times[index] || index > 0 && delivery.Values[index] != int64(raw.Times[index]-raw.Times[index-1]) {
+				t.Fatal("lost local delivery spacing", index)
+			}
+
 			if raw.Intervals[index] != time.Duration(value)*time.Millisecond {
 				t.Fatal("used local spacing for counter interval", value, raw.Intervals[index])
 			}

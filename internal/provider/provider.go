@@ -474,7 +474,7 @@ func (result *Result) compactChannels() {
 	prefix := 0
 
 	if result.Source.burst != nil {
-		lanes -= 2 // spacing and read latency are diagnostic lanes
+		lanes -= 2 // The spacing and read latency traces are outside the counter mask.
 		prefix = 3
 	}
 

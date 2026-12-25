@@ -306,7 +306,7 @@ func displayPair(left, right *rawSeries) bool {
 }
 
 func comparablePair(left, right *rawSeries) bool {
-	if left.Role == "poll spacing" || right.Role == "poll spacing" {
+	if left.DeliverySpacing || right.DeliverySpacing {
 		return false
 	}
 
@@ -593,6 +593,58 @@ func TestCenteredEvidence(t *testing.T) {
 
 	if !comparablePair(&irq, &switches) || comparablePair(&irq, &irq) {
 		t.Fatal("incorrect same-acquisition comparison")
+	}
+}
+
+func TestAcceptedSpacingComparisons(t *testing.T) {
+	spacing := rawSeries{Name: "active/poll-ns", Base: "active", Alias: "active.poll-ns", Schedule: "activity", Role: "poll spacing"}
+	peer := rawSeries{Name: "timer", Base: "timer", Alias: "timer", Schedule: "timing", Role: "duration"}
+
+	for index := range assessmentFloor {
+		end := time.Duration(index+1) * sharedBin
+		value := int64(index%5 + 1)
+
+		spacing.Times = append(spacing.Times, end, end+1)
+		spacing.Values = append(spacing.Values, value, int64(1000-index))
+		spacing.Accepted = append(spacing.Accepted, true, false)
+
+		peer.Times = append(peer.Times, end)
+		peer.Values = append(peer.Values, value)
+		peer.Accepted = append(peer.Accepted, true)
+	}
+
+	var report assessmentReport
+
+	raw := []rawSeries{spacing, peer}
+	accepted := []rawSeries{spacing.acceptedOnly(), peer.acceptedOnly()}
+	rows := make([]summary, len(raw))
+
+	report.compareWindow(make(map[pairKey]*relationship), rows, raw, accepted, 1)
+
+	if len(report.Relationships) != 1 || !report.Relationships[0].SharedTimer || report.Relationships[0].Accepted.Bins != assessmentFloor {
+		t.Fatal("missing timing relationship", report.Relationships)
+	}
+
+	pair := rows[0].Accepted.Strongest
+	if pair == nil || pair.Correlation == nil || math.Abs(*pair.Correlation-1) > 1e-12 || rows[0].Accepted.Comparison != "bin mean" {
+		t.Fatal("rejected spacing changed accepted dependencies", pair)
+	}
+
+	previous := spacing
+	previous.Values = peer.Values
+	previous.Times = peer.Times
+	previous.Accepted = peer.Accepted
+
+	restart := accepted[0].alignedRestart(&previous)
+
+	if restart.Count != assessmentFloor || restart.Match == nil || *restart.Match != 1 || restart.Method != "bin mean" {
+		t.Fatal("rejected spacing changed restart comparison", restart)
+	}
+
+	peer.Role = "read latency"
+
+	if comparablePair(&spacing, &peer) {
+		t.Fatal("compared spacing to diagnostic latency")
 	}
 }
 

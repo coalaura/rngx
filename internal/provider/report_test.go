@@ -402,7 +402,7 @@ func (row *dependencies) include(trial, peer *rawSeries, name string, width time
 
 func timerDerived(trial *rawSeries) bool {
 	switch trial.Role {
-	case "duration", "read latency", "display period", "phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns":
+	case "duration", "poll spacing", "read latency", "display period", "phase-ns", "drift-ns", "fluctuation-ns", "bracket-ns":
 		return true
 	}
 
@@ -487,7 +487,7 @@ func (trial *rawSeries) restartRate(previous *rawSeries) *comparison {
 }
 
 func (trial *rawSeries) diagnostic() bool {
-	return trial.Role == "read latency" || trial.Role == "poll spacing"
+	return trial.Role == "read latency" || trial.DeliverySpacing
 }
 
 func (trial *rawSeries) collectorAssurance() Assurance {
