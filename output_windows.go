@@ -45,13 +45,25 @@ func openExclusive(path string) (*os.File, error) {
 	// Filesystems without persistent ACLs can ignore the supplied descriptor.
 	err = checkOwnerACL(handle, user.User.Sid)
 	if err != nil {
-		remove := byte(1)
-		cleanup := windows.SetFileInformationByHandle(handle, windows.FileDispositionInfo, &remove, 1)
-
-		return nil, errors.Join(err, cleanup, windows.CloseHandle(handle))
+		return nil, errors.Join(err, deleteOnClose(handle), windows.CloseHandle(handle))
 	}
 
 	return os.NewFile(uintptr(handle), path), nil
+}
+
+func discardUnverified(file *os.File) error {
+	err := deleteOnClose(windows.Handle(file.Fd()))
+	if err != nil {
+		return &os.PathError{Op: "delete on close", Path: file.Name(), Err: err}
+	}
+
+	return nil
+}
+
+func deleteOnClose(handle windows.Handle) error {
+	remove := byte(1)
+
+	return windows.SetFileInformationByHandle(handle, windows.FileDispositionInfo, &remove, 1)
 }
 
 func checkOwnerACL(handle windows.Handle, user *windows.SID) error {

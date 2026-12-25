@@ -163,6 +163,11 @@ func TestPartialOutputCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	_, err = out.create(path + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	err = file.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -181,6 +186,143 @@ func TestPartialOutputCleanup(t *testing.T) {
 	}
 
 	out.finish(&err)
+
+	if !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "output replaced") {
+		t.Fatalf("expected close and replacement errors: %v", err)
+	}
+
+	checkContents(t, path, data)
+
+	_, err = os.Lstat(path + ".pub")
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("close failure left the other output behind")
+	}
+}
+
+func TestKeyPairStatFailure(t *testing.T) {
+	directory := t.TempDir()
+	prefix := filepath.Join(directory, "pair")
+	failure := errors.New("initial stat failed")
+
+	var out outputs
+
+	_, err := out.create(prefix + ".pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first := true
+
+	stat := func(file *os.File) (os.FileInfo, error) {
+		if first {
+			first = false
+
+			return nil, failure
+		}
+
+		return file.Stat()
+	}
+
+	public, err := out.createWithStat(prefix+".pub.pem", stat)
+	out.finish(&err)
+
+	if public != nil || !errors.Is(err, failure) {
+		t.Fatalf("lost public file stat failure: %v", err)
+	}
+
+	entries, err := os.ReadDir(directory)
+	if err != nil || len(entries) != 0 {
+		t.Fatal("partial key pair left behind")
+	}
+}
+
+func TestOutputIdentityFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "output")
+	initial := errors.New("initial stat failed")
+	retry := errors.New("cleanup stat failed")
+
+	var (
+		out    outputs
+		opened *os.File
+	)
+
+	stat := func(file *os.File) (os.FileInfo, error) {
+		if opened == nil {
+			opened = file
+
+			return nil, initial
+		}
+
+		return nil, retry
+	}
+
+	file, err := out.createWithStat(path, stat)
+	out.finish(&err)
+
+	if file != nil || !errors.Is(err, initial) || !errors.Is(err, retry) {
+		t.Fatalf("lost metadata errors: %v", err)
+	}
+
+	closeErr := opened.Close()
+	if !errors.Is(closeErr, os.ErrClosed) {
+		t.Fatal("unverified file still open")
+	}
+
+	if runtime.GOOS == "windows" {
+		_, err = os.Lstat(path)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("handle-based deletion failed")
+		}
+
+		return
+	}
+
+	if !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "untouched") {
+		t.Fatalf("unverified path not reported: %v", err)
+	}
+
+	checkContents(t, path, nil)
+}
+
+func TestReplacementDuringStatFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("exclusive handle prevents replacement while open")
+	}
+
+	path := filepath.Join(t.TempDir(), "output")
+	data := []byte("replacement")
+	failure := errors.New("stat failed")
+
+	var out outputs
+
+	first := true
+
+	stat := func(file *os.File) (os.FileInfo, error) {
+		if !first {
+			return file.Stat()
+		}
+
+		first = false
+
+		err := os.Rename(path, path+".moved")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = os.WriteFile(path, data, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return nil, failure
+	}
+
+	_, err := out.createWithStat(path, stat)
+	out.finish(&err)
+
+	if !errors.Is(err, failure) || !strings.Contains(err.Error(), "output replaced") {
+		t.Fatalf("expected stat and replacement errors: %v", err)
+	}
 
 	checkContents(t, path, data)
 }

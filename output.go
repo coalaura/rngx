@@ -17,14 +17,24 @@ type outputs struct {
 }
 
 func (out *outputs) create(path string) (*os.File, error) {
+	return out.createWithStat(path, (*os.File).Stat)
+}
+
+func (out *outputs) createWithStat(path string, stat func(*os.File) (os.FileInfo, error)) (*os.File, error) {
 	file, err := openExclusive(path)
 	if err != nil {
 		return nil, err
 	}
 
-	info, err := file.Stat()
+	info, err := stat(file)
 	if err != nil {
-		return nil, errors.Join(err, file.Close())
+		// Retry on the open handle only to establish identity for cleanup.
+		var retryErr error
+
+		info, retryErr = stat(file)
+		if retryErr != nil {
+			return nil, errors.Join(err, retryErr, discardUnverified(file), file.Close())
+		}
 	}
 
 	index := 0
@@ -34,6 +44,10 @@ func (out *outputs) create(path string) (*os.File, error) {
 	}
 
 	out.files[index] = createdFile{file: file, info: info}
+
+	if err != nil {
+		return nil, err
+	}
 
 	if !info.Mode().IsRegular() || runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("cannot create an owner-only regular file at %q", path)

@@ -24,10 +24,12 @@ type cliResult struct {
 	code   int
 }
 
-func TestCLISmoke(t *testing.T) {
+func cliRunner(t *testing.T) func(...string) cliResult {
+	t.Helper()
+
 	path := os.Getenv("RNGX_TEST_BINARY")
 	if path == "" {
-		t.Skip("set RNGX_TEST_BINARY to a built or signed CLI")
+		t.Fatal("set RNGX_TEST_BINARY to a built or signed CLI")
 	}
 
 	binary, err := filepath.Abs(path)
@@ -35,7 +37,7 @@ func TestCLISmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	run := func(args ...string) cliResult {
+	return func(args ...string) cliResult {
 		t.Helper()
 
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -57,6 +59,14 @@ func TestCLISmoke(t *testing.T) {
 
 		return cliResult{output: output.Bytes(), log: log.String(), code: child.ProcessState.ExitCode()}
 	}
+}
+
+func TestCLISmoke(t *testing.T) {
+	if os.Getenv("RNGX_TEST_BINARY") == "" {
+		t.Skip("set RNGX_TEST_BINARY to a built or signed CLI")
+	}
+
+	run := cliRunner(t)
 
 	info := run("--version")
 	version := os.Getenv("RNGX_TEST_VERSION")
@@ -115,7 +125,7 @@ func TestCLISmoke(t *testing.T) {
 	private := readKey(t, prefix+".der", "PRIVATE KEY", "der")
 	public := readKey(t, prefix+".pub.der", "PUBLIC KEY", "der")
 
-	_, err = x509.ParsePKCS8PrivateKey(private)
+	_, err := x509.ParsePKCS8PrivateKey(private)
 	if err != nil || !strings.Contains(pair.log, fmt.Sprintf("%x", sha256.Sum256(public))) {
 		t.Fatal("invalid private key or public fingerprint")
 	}

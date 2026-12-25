@@ -15,6 +15,22 @@ permissions:
   contents: read
 
 jobs:
+  openssl:
+    name: OpenSSL interoperability
+    if: ${{ !inputs.signed }}
+    runs-on: ubuntu-24.04
+    container: golang:1.27-trixie
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7 # v7
+        with:
+          persist-credentials: false
+      - name: Verify CLI key pairs with OpenSSL
+        run: |
+          openssl version
+          go build -o rngx .
+          RNGX_TEST_BINARY=./rngx go test -tags openssl -count=1 -v -run '^TestOpenSSL$' .
+
   native:
     name: ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ${{ matrix.runner }}
