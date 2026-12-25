@@ -63,17 +63,17 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        # Builder v0.6.0 publishes amd64 verifiers for both target architectures.
+        # Builder publishes amd64 verifiers for both target architectures.
         include:
           - goos: linux
             runner: ubuntu-24.04
-            sha256: 9107c7aeb4f89104486ce1099476cbd16a33228c36e31142bb61c6b357c1c6b4
+            sha256: 891b0d2069732e8f553b98d903dff6312b4a0e64b3c9b37c48c25cfedfec560d
           - goos: darwin
             runner: macos-15-intel
-            sha256: 07a222b952074ace3968b71985dd1a38366f8a2142de84720ae90ffae7856019
+            sha256: 3e3f3e28fceec3c5bbb0ce8e72671a9c8ec2b976f69b02ec7b1ac6170868e805
           - goos: windows
             runner: windows-2025
-            sha256: a1e04c5eaedc0cb7ae314af6044283e1887500fe630a2b462d27de90bf30bf86
+            sha256: 2799dbc1242d3f391759e9f795c97d2ee0e809c3df2b12e51050a95ff3349c7b
     steps:
       - uses: actions/download-artifact@v8 # v8
         with:
