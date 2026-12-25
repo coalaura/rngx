@@ -26,6 +26,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify CLI key pairs with OpenSSL
+        env:
+          GOFLAGS: -buildvcs=false
         run: |
           openssl version
           go build -o rngx .
