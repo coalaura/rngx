@@ -11,6 +11,7 @@ import (
 
 const (
 	maxActivityDevices = 4
+	compositionMask    = 1<<2 | 1<<3
 	activityFloor      = 500 * time.Microsecond
 	activityCeiling    = 256 * time.Millisecond
 	sensorCeiling      = 4 * time.Second
@@ -234,7 +235,19 @@ func (probe *activity) updateAt(result *Result, current counters, polled, now ti
 
 	var delta counters
 
+	// A gap invalidates both adjacent composition deltas. The compact
+	// record has one mask for the whole burst, so omit both lanes for
+	// that burst and keep the independent refresh endpoints intact.
+	if probe.display && len(probe.labels) == 4 && (current[3] == 0 || prior[3] == 0) {
+		result.omitted |= compositionMask
+		probe.periods[1] = 0
+	}
+
 	for index, value := range current {
+		if result.omitted&(1<<index) != 0 {
+			continue
+		}
+
 		delta[index] = value - prior[index]
 
 		if probe.gauge {

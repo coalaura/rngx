@@ -71,6 +71,7 @@ type acquisition struct {
 	Source            string         `json:"source"`
 	Storage           *storageInfo   `json:"storage_topology,omitempty"`
 	Status            string         `json:"status"`
+	Assurance         Assurance      `json:"assurance"`
 	Scheduled         int            `json:"scheduled"`
 	Attempts          int            `json:"attempts"`
 	Deferred          int            `json:"deferred"`
@@ -94,7 +95,7 @@ type summary struct {
 	Family          string        `json:"family"`
 	Schedule        string        `json:"schedule"`
 	Kind            Kind          `json:"kind"`
-	Assurance       Assurance     `json:"assurance"`
+	Assurance       Assurance     `json:"collector_assurance"`
 	Candidate       bool          `json:"physical_candidate"`
 	Eligible        bool          `json:"physical_eligible"`
 	Exclusion       string        `json:"exclusion,omitempty"`
@@ -124,7 +125,10 @@ type summary struct {
 	RestartRate     *comparison   `json:"previous_start_rate_per_second,omitempty"`
 	AcceptedRestart comparison    `json:"accepted_previous_start"`
 	Channel         string        `json:"channel_state,omitempty"`
+	Acceptance      string        `json:"sample_acceptance"`
+	OmittedSamples  int           `json:"omitted_samples"`
 	AcceptedSamples int           `json:"accepted_samples"`
+	AcceptedChannel string        `json:"accepted_channel_state,omitempty"`
 	Accepted        dependencies  `json:"accepted_dependencies"`
 	dependencies
 }
@@ -177,6 +181,7 @@ func acquisitionOf(trial *rawSeries, start, window int) acquisition {
 		Start:             start,
 		Window:            window,
 		Source:            trial.Collector,
+		Assurance:         trial.collectorAssurance(),
 		Storage:           trial.Storage,
 		Scheduled:         trial.Attempts + trial.Deferred,
 		Attempts:          trial.Attempts,
@@ -426,6 +431,11 @@ func (trial *rawSeries) acceptedOnly() rawSeries {
 	}
 
 	limit := min(len(values), len(trial.Values), len(trial.Times), len(trial.Accepted))
+
+	if trial.diagnostic() {
+		limit = 0
+	}
+
 	count := 0
 
 	for _, accepted := range trial.Accepted[:limit] {
@@ -476,27 +486,88 @@ func (trial *rawSeries) restartRate(previous *rawSeries) *comparison {
 	return &pair
 }
 
+func (trial *rawSeries) diagnostic() bool {
+	return trial.Role == "read latency" || trial.Role == "poll spacing"
+}
+
+func (trial *rawSeries) collectorAssurance() Assurance {
+	incomplete := trial.Planned > 0 && (len(trial.Values) != trial.Planned || trial.Attempts != trial.Expected)
+	if trial.Assurance == "" || trial.Rejected > 0 || trial.Deferred > 0 || trial.Truncated || trial.Failure != "" || trial.SetupErr != "" || incomplete {
+		return Rejected
+	}
+
+	if trial.Attempts > 0 && trial.Attempts < trial.Expected {
+		return Rejected
+	}
+
+	return trial.Assurance
+}
+
+func (trial *rawSeries) channelState() string {
+	if len(trial.Values) < 2 {
+		return "insufficient samples"
+	}
+
+	first := trial.Values[0]
+
+	for _, value := range trial.Values[1:] {
+		if value != first {
+			return "varying"
+		}
+	}
+
+	if trial.activityCounter() && first == 0 {
+		return "inactive"
+	}
+
+	return "constant"
+}
+
 func describe(trial *rawSeries, prior []int64) summary {
+	accepted := trial.acceptedOnly()
+
+	return describeAccepted(trial, &accepted, prior)
+}
+
+func describeAccepted(trial, accepted *rawSeries, prior []int64) summary {
 	values := trial.Values
 
 	row := summary{
-		Family:    PublicFamily(trial.Group),
-		Schedule:  trial.Schedule,
-		Kind:      trial.Kind,
-		Assurance: trial.Assurance,
-		Candidate: trial.Candidate,
-		Exclusion: trial.Exclusion,
-		Samples:   len(values),
-		Planned:   trial.Planned,
-		Truncated: trial.Truncated,
-		Collector: trial.Collector,
-		Role:      trial.Role,
-		Evidence:  trial.Evidence,
+		Family:          PublicFamily(trial.Group),
+		Schedule:        trial.Schedule,
+		Kind:            trial.Kind,
+		Assurance:       trial.collectorAssurance(),
+		Candidate:       trial.Candidate,
+		Exclusion:       trial.Exclusion,
+		Samples:         len(values),
+		Planned:         trial.Planned,
+		Truncated:       trial.Truncated,
+		Collector:       trial.Collector,
+		Role:            trial.Role,
+		Evidence:        trial.Evidence,
+		AcceptedSamples: len(accepted.Values),
+		OmittedSamples:  trial.Omitted,
 	}
 
-	incomplete := trial.Planned > 0 && (len(values) != trial.Planned || trial.Attempts != trial.Expected)
-	if trial.Assurance == "" || trial.Rejected > 0 || trial.Deferred > 0 || trial.Truncated || trial.Failure != "" || incomplete || len(values) == 0 {
-		row.Assurance = Rejected
+	switch {
+	case trial.diagnostic():
+		row.Acceptance = "diagnostic only"
+	case row.AcceptedSamples == 0 && row.OmittedSamples > 0:
+		row.Acceptance = "omitted"
+	case row.AcceptedSamples == 0:
+		row.Acceptance = "none"
+	case row.AcceptedSamples < row.Samples:
+		row.Acceptance = "partial"
+	default:
+		row.Acceptance = "all"
+	}
+
+	if trial.Schedule != "hardware" {
+		row.Channel = trial.channelState()
+
+		if row.AcceptedSamples > 0 {
+			row.AcceptedChannel = accepted.channelState()
+		}
 	}
 
 	row.Eligible = row.Candidate && (row.Assurance == Qualified || row.Assurance == Validated)
@@ -520,6 +591,7 @@ func describe(trial *rawSeries, prior []int64) summary {
 
 	duration := row.Span
 	count := len(values) - 1
+	incomplete := trial.Planned > 0 && (len(values) != trial.Planned || trial.Attempts != trial.Expected)
 
 	if trial.Planned > 0 {
 		duration = trial.ReadTime
@@ -543,10 +615,6 @@ func describe(trial *rawSeries, prior []int64) summary {
 
 	if row.Restart.Count >= assessmentFloor {
 		row.Restart.Match = new(agreement(prior, values))
-	}
-
-	if trial.Schedule == "activity" || trial.Schedule == "sensor" || trial.Role != "duration" && trial.Schedule == "timing" {
-		row.Channel = "insufficient samples"
 	}
 
 	if len(values) < 2 {
@@ -592,17 +660,6 @@ func describe(trial *rawSeries, prior []int64) summary {
 	row.Deviation = new(math.Sqrt(stats.varianceLeft / float64(len(values)-1)))
 	row.Period, row.Agreement = strongestPeriod(values)
 	row.Marginal = new(empiricalMinEntropy(values))
-
-	if row.Channel != "" {
-		switch {
-		case row.Changes != 0:
-			row.Channel = "varying"
-		case trial.activityCounter() && values[0] == 0:
-			row.Channel = "inactive"
-		default:
-			row.Channel = "constant"
-		}
-	}
 
 	adjusted, reason := trial.iidMarginalEstimate(*row.Marginal)
 	row.Unavailable = reason
@@ -713,7 +770,7 @@ func TestRawCollectors(t *testing.T) {
 	}
 
 	report := assessmentReport{
-		Schema:          "rngx-descriptive-v7",
+		Schema:          "rngx-descriptive-v8",
 		Target:          runtime.GOOS + "/" + runtime.GOARCH,
 		Go:              runtime.Version(),
 		Timer:           timerName,
@@ -789,7 +846,7 @@ func TestRawCollectors(t *testing.T) {
 					prefix = prior.raw.Values
 				}
 
-				row := describe(trial, prefix)
+				row := describeAccepted(trial, &accepted[index], prefix)
 
 				if trial.Schedule == "timing" {
 					row.AlignedRaw = new(trial.alignedRestart(prior.raw))
@@ -797,7 +854,6 @@ func TestRawCollectors(t *testing.T) {
 
 				row.RestartRate = trial.restartRate(prior.raw)
 				row.AcceptedRestart = accepted[index].alignedRestart(prior.accepted)
-				row.AcceptedSamples = len(accepted[index].Values)
 				row.Start = restart + 1
 				row.Window = window + 1
 				row.Source = trial.Alias

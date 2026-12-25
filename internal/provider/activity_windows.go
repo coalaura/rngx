@@ -10,8 +10,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const dwmTimingSize = 292
-
 // PERFORMANCE_INFORMATION from psapi.h. All memory sizes are page counts.
 type performanceInfo struct {
 	size                              uint32
@@ -68,10 +66,10 @@ func (scan *discovery) appendComposition(sources []Source, read func() (counters
 		display: true,
 	}
 
-	// DWM can expose a live refresh clock without composition events.
-	// Keep the selected pairs fixed for the lifetime of this probe.
+	// Discovery may select refresh alone. A later gap in a selected
+	// composition stream is handled at the pair boundary in updateAt.
 	if initial[3] == 0 {
-		scan.failed("display.composition", "graphics", errDeviceIdle)
+		scan.failed("display.composition", "graphics", errDWMComposition)
 		probe.labels = probe.labels[:2]
 
 		probe.read = func() (counters, error) {
@@ -80,14 +78,7 @@ func (scan *discovery) appendComposition(sources []Source, read func() (counters
 			return counters{values[0], values[1]}, err
 		}
 	} else {
-		probe.read = func() (counters, error) {
-			values, err := read()
-			if err == nil && values[3] == 0 {
-				return counters{}, errMeasurement
-			}
-
-			return values, err
-		}
+		probe.read = read
 	}
 
 	return append(sources, probe.source())
@@ -151,25 +142,6 @@ func dwmStatus(status uint32) error {
 	default:
 		return errInitialization
 	}
-}
-
-func dwmValues(data []byte, now, hz int64) (counters, error) {
-	if len(data) != dwmTimingSize || binary.LittleEndian.Uint32(data) != dwmTimingSize || now <= 0 || hz <= 0 {
-		return counters{}, errMeasurement
-	}
-
-	vblank := binary.LittleEndian.Uint64(data[28:])
-	compose := binary.LittleEndian.Uint64(data[48:])
-
-	if vblank == 0 || vblank > uint64(now) || uint64(now)-vblank > uint64(hz) || compose > uint64(now) {
-		return counters{}, errMeasurement
-	}
-
-	if compose == 0 || uint64(now)-compose > uint64(hz) {
-		return counters{binary.LittleEndian.Uint64(data[36:]), vblank}, nil
-	}
-
-	return counters{binary.LittleEndian.Uint64(data[36:]), vblank, binary.LittleEndian.Uint64(data[56:]), compose}, nil
 }
 
 func (scan *discovery) appendWindowsLinks(sources []Source) []Source {

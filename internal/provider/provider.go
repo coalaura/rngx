@@ -448,6 +448,7 @@ func (result *Result) mergeBurst(next *Result) {
 
 		*result = *next
 		result.traceAccepted = nil
+		result.omitted = 0
 
 		return
 	}
@@ -457,6 +458,7 @@ func (result *Result) mergeBurst(next *Result) {
 	}
 
 	result.Method = next.Method
+	result.omitted |= next.omitted
 	result.traceAccepted = append(result.traceAccepted, next.traceAccepted...)
 	result.Duration = next.Duration
 	result.Samples += next.Samples
@@ -486,6 +488,10 @@ func (result *Result) compactChannels() {
 	var mask uint8
 
 	for lane := range lanes {
+		if result.omitted&(1<<lane) != 0 {
+			continue
+		}
+
 		offset := (prefix + lane) * 8
 
 		// Missing display events must not turn a fixed period into a

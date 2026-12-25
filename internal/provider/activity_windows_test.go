@@ -109,6 +109,27 @@ func TestDWMDiscovery(t *testing.T) {
 	}
 }
 
+func TestDWMDiscoveryThenIdle(t *testing.T) {
+	var scan discovery
+
+	current := counters{10, 100, 8, 90}
+
+	sources := scan.appendComposition(nil, func() (counters, error) {
+		return current, nil
+	})
+
+	if len(sources) != 1 || len(sources[0].burst.labels) != 4 {
+		t.Fatal("missing DWM pairs")
+	}
+
+	current = counters{11, 110}
+	values, err := sources[0].burst.read()
+
+	if err != nil || values != current {
+		t.Fatal("lost refresh after composition stopped", values, err)
+	}
+}
+
 func TestPhysicalDiskInstances(t *testing.T) {
 	if Rejection(pdhFailure(0xc0000bdb)) != "permission denied" || !errors.Is(pdhFailure(0xc0000bb9), errAPI) || !errors.Is(pdhFailure(0x800007d5), errDeviceIdle) {
 		t.Fatal("lost PDH failure category")

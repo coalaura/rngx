@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -68,6 +67,13 @@ type replayFilter struct {
 type healthTests struct {
 	last, anchor       uint64
 	run, matches, size int
+}
+
+// Index aligned starts within one acquisition by the low ten bits of
+// their prefix. Slots are one-based; collisions keep every candidate.
+type batchIndex struct {
+	head [1024]uint8
+	next [WindowBytes/16 + 1]uint8
 }
 
 func (state *history) observe(ctx context.Context, result *Result) error {
@@ -167,6 +173,8 @@ func (state *history) collect(ctx context.Context, result *Result) error {
 }
 
 func (state *history) readWindow(ctx context.Context, result *Result, data []byte) error {
+	var seen batchIndex
+
 	completed := 0
 
 	// Keep the entire old window searchable until the last batch, even
@@ -211,14 +219,36 @@ func (state *history) readWindow(ctx context.Context, result *Result, data []byt
 
 		// Check within this acquisition too, before inserting any blocks
 		// into the history. Include matches crossing a batch boundary.
-		for prior := 0; prior+16 < completed; prior += 16 {
-			if bytes.Contains(data[max(start, prior+1):completed], data[prior:prior+16]) {
-				return state.fail(errors.New("periodic hardware data"))
-			}
+		if seen.repeated(data[:completed], start) {
+			return state.fail(errors.New("periodic hardware data"))
 		}
 	}
 
 	return ctx.Err()
+}
+
+func (seen *batchIndex) repeated(data []byte, start int) bool {
+	// Each newly complete 16-byte span is checked once, including
+	// unaligned and overlapping matches. Insert only after comparison.
+	for offset := start; offset+16 <= len(data); offset++ {
+		block := data[offset : offset+16]
+		bucket := binary.LittleEndian.Uint16(block) % uint16(len(seen.head))
+
+		for slot := seen.head[bucket]; slot != 0; slot = seen.next[slot] {
+			prior := (int(slot) - 1) * 16
+			if [16]byte(data[prior:]) == [16]byte(block) {
+				return true
+			}
+		}
+
+		if offset%16 == 0 {
+			slot := uint8(offset/16 + 1)
+			seen.next[slot] = seen.head[bucket]
+			seen.head[bucket] = slot
+		}
+	}
+
+	return false
 }
 
 func (state *history) fail(err error) error {

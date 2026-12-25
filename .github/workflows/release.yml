@@ -7,9 +7,16 @@ on:
 permissions:
   contents: read
 
+env:
+  BUILDER_VERSION: v0.6.0
+
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: ci
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -23,6 +30,7 @@ jobs:
         id: build
         uses: coalaura/build@v1
         with:
+          version: ${{ env.BUILDER_VERSION }}
           os: ${{ matrix.goos }}
           arch: ${{ matrix.goarch }}
           optimization: compatible
@@ -35,6 +43,7 @@ jobs:
         id: sign
         uses: coalaura/sign@v1
         with:
+          version: ${{ env.BUILDER_VERSION }}
           path: ${{ steps.build.outputs.path }}
           key: ${{ secrets.COALAURA_PFX }}
           passphrase: ${{ secrets.COALAURA_PFX_PASSWORD }}
@@ -48,9 +57,54 @@ jobs:
           path: ${{ steps.sign.outputs.path }}
           if-no-files-found: error
 
+  verify:
+    name: Verify ${{ matrix.goos }} signatures and timestamps
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        # Builder v0.6.0 publishes amd64 verifiers for both target architectures.
+        include:
+          - goos: linux
+            runner: ubuntu-24.04
+            sha256: 9107c7aeb4f89104486ce1099476cbd16a33228c36e31142bb61c6b357c1c6b4
+          - goos: darwin
+            runner: macos-15-intel
+            sha256: 07a222b952074ace3968b71985dd1a38366f8a2142de84720ae90ffae7856019
+          - goos: windows
+            runner: windows-2025
+            sha256: a1e04c5eaedc0cb7ae314af6044283e1887500fe630a2b462d27de90bf30bf86
+    steps:
+      - uses: actions/download-artifact@v8 # v8
+        with:
+          pattern: signed-rngx-${{ matrix.goos }}-*
+          merge-multiple: true
+          path: dist
+      - name: Verify signed binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.goos }}
+          EXT: ${{ matrix.goos == 'windows' && '.exe' || '' }}
+        run: |
+          verifier="builder-$TARGET-amd64$EXT"
+          curl --fail --location --retry 3 -o "$verifier" "https://github.com/coalaura/builder/releases/download/$BUILDER_VERSION/$verifier"
+          test "$(openssl dgst -sha256 -r "$verifier" | cut -d ' ' -f1)" = "${{ matrix.sha256 }}"
+          chmod +x "$verifier"
+          for arch in amd64 arm64; do
+            "./$verifier" verify "dist/rngx-$TARGET-$arch$EXT" \
+              --cert-chain https://wiese2.org/pki/issuing.pem \
+              --cert-chain https://wiese2.org/pki/root.pem
+          done
+
+  smoke:
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+    with:
+      signed: true
+
   release:
     name: Publish release
-    needs: build
+    needs: [ci, verify, smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -67,7 +121,9 @@ jobs:
 
       - name: Generate checksums
         working-directory: dist
-        run: sha256sum -b rngx-* > SHA256SUMS
+        run: |
+          sha256sum -b rngx-{darwin,linux}-{amd64,arm64} rngx-windows-{amd64,arm64}.exe > SHA256SUMS
+          test "$(find . -type f | wc -l)" -eq 7
 
       - name: Attest build provenance
         uses: actions/attest@v4

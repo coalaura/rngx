@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+    inputs:
+      signed:
+        description: Smoke-test the signed artifacts from this run
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64, runner: ubuntu-24.04 }
+          - { goos: linux, goarch: arm64, runner: ubuntu-24.04-arm }
+          - { goos: windows, goarch: amd64, runner: windows-2025 }
+          - { goos: windows, goarch: arm64, runner: windows-11-arm }
+          - { goos: darwin, goarch: amd64, runner: macos-15-intel }
+          - { goos: darwin, goarch: arm64, runner: macos-15 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      BINARY: rngx-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goos == 'windows' && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v7 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6 # v6
+        with:
+          go-version-file: go.mod
+          architecture: ${{ matrix.goarch == 'amd64' && 'x64' || 'arm64' }}
+      - name: Check native toolchain
+        run: |
+          go version
+          test "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "${{ matrix.goos }}/${{ matrix.goarch }}"
+      - name: Unit tests
+        if: ${{ !inputs.signed }}
+        run: go test ./...
+      - name: Vet
+        if: ${{ !inputs.signed }}
+        run: go vet ./...
+      - name: Race detector
+        if: ${{ !inputs.signed && (matrix.goos != 'windows' || matrix.goarch != 'arm64') }}
+        run: go test -race ./...
+      - name: Build CLI
+        if: ${{ !inputs.signed }}
+        run: go build -o "$BINARY" .
+      - name: Download signed CLI
+        if: inputs.signed
+        uses: actions/download-artifact@v8 # v8
+        with:
+          name: signed-rngx-${{ matrix.goos }}-${{ matrix.goarch }}
+      - name: CLI smoke tests
+        env:
+          RNGX_TEST_VERSION: ${{ inputs.signed && github.ref_name || '' }}
+        run: |
+          chmod +x "$BINARY"
+          RNGX_TEST_BINARY="$BINARY" go test -count=1 -run '^TestCLISmoke$' .

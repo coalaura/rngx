@@ -248,6 +248,29 @@ func TestAssessmentGaugeInputs(t *testing.T) {
 		accepted := raw.acceptedOnly()
 		sibling := series[3].acceptedOnly()
 
+		for index := range series {
+			trial := &series[index]
+
+			row := describe(trial, nil)
+			collector := acquisitionOf(trial, 1, 1)
+
+			if collector.Status != "partial" || collector.Accepted != assessmentRounds-1 || collector.Assurance != Rejected || row.Assurance != collector.Assurance {
+				t.Fatal("collector history differs across lanes", index, collector)
+			}
+
+			if index < 2 {
+				if row.Acceptance != "diagnostic only" || row.AcceptedSamples != 0 || len(trial.acceptedOnly().Values) != 0 {
+					t.Fatal("diagnostic input", index, row)
+				}
+
+				continue
+			}
+
+			if row.Acceptance != "partial" || row.AcceptedChannel != "varying" || row.AcceptedSamples+row.OmittedSamples != len(raw.Values)-3 {
+				t.Fatal("lost partial acquisition", index, row)
+			}
+		}
+
 		if len(raw.Values) < assessmentFloor || len(accepted.Values) != len(raw.Values)-3 || raw.Accepted[0] || raw.Accepted[maxPolls] || raw.Accepted[maxPolls+1] {
 			t.Fatal("baseline or rejected burst changed acceptance", raw.Accepted)
 		}
@@ -267,6 +290,63 @@ func TestAssessmentGaugeInputs(t *testing.T) {
 			want := raw.Values[position] - raw.Values[position-1]
 			if value != want || value >= 0 || accepted.Times[index] != raw.Times[position] {
 				t.Fatalf("poll %d: got %d, want signed input %d at its acquisition time", position, value, want)
+			}
+		}
+	})
+}
+
+func TestAssessmentMixedClockLanes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var round int64
+
+		source := Source{Name: "clock-comparison", Group: "clock", Kind: Observation, lanes: clockLanes}
+
+		source.observe = func(_ context.Context, result *Result) error {
+			round++
+
+			result.sample(0, 0, round, 7)
+			result.sample(round, 0, round, 7)
+
+			return nil
+		}
+
+		series := assess(t.Context(), []Source{source})
+		active := series[0].acceptedOnly()
+
+		if len(active.Values) != 2*timingRounds || active.Values[0] != 0 || active.Values[1] != 1 {
+			t.Fatal("lost zero in varying channel", active.Values)
+		}
+
+		for index := range series {
+			trial := &series[index]
+			row := describe(trial, nil)
+
+			if row.Assurance != AssuranceSupplemental || trial.Attempts != timingRounds {
+				t.Fatal("lost collector assurance", index, row)
+			}
+
+			if index == 0 {
+				if row.Acceptance != "all" || row.AcceptedChannel != "varying" {
+					t.Fatal(row)
+				}
+
+				continue
+			}
+
+			if row.Acceptance != "omitted" || row.OmittedSamples != row.Samples || row.AcceptedSamples != 0 || row.AcceptedChannel != "" {
+				t.Fatal("constant acquisition entered accepted inputs", index, row)
+			}
+
+			// A lane can change between acquisitions yet be absent from every record.
+			if (index == 2) != (row.Channel == "varying") {
+				t.Fatal(index, row.Channel)
+			}
+
+			filtered := trial.acceptedOnly()
+
+			stats := matchedBins(&active, &filtered, sharedBin)
+			if stats.count != 0 {
+				t.Fatal("omitted samples changed dependency analysis")
 			}
 		}
 	})

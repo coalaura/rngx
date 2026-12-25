@@ -515,12 +515,16 @@ func benchmarkPhysical(b *testing.B, size int64) {
 	b.ReportAllocs()
 	b.SetBytes(size)
 
+	start := processCPU(b)
+
 	for b.Loop() {
 		err := stream.Physical(b.Context(), io.Discard, size)
 		if err != nil {
 			b.Fatal(err)
 		}
 	}
+
+	reportCPU(b, start)
 
 	b.ReportMetric(float64(reads)*64/float64(b.N), "hardware-B/op")
 }
@@ -531,12 +535,16 @@ func BenchmarkSecureOS(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(requestSize)
 
+	start := processCPU(b)
+
 	for b.Loop() {
 		err := stream.Secure(b.Context(), io.Discard, requestSize)
 		if err != nil {
 			b.Fatal(err)
 		}
 	}
+
+	reportCPU(b, start)
 }
 
 func mockHardware(reads *int, limit int) provider.Source {

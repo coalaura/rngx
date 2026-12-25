@@ -75,6 +75,7 @@ type rawSeries struct {
 	Deltas            []int64         // Signed activity gauge inputs at accepted positions in Values.
 	Intervals         []time.Duration // Acquisition intervals for cumulative activity deltas only.
 	Accepted          []bool          // Aligned with Values, after acquisition and series checks.
+	Omitted           int             // Traced in accepted records but removed by channel compaction.
 }
 
 type parameters struct {
@@ -681,11 +682,12 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 						if !start.IsZero() {
 							interval = end.Sub(start)
 
+							// Poll timing describes the schedule; neither diagnostic
+							// lane inherits a counter's acceptance token.
+							tap.lanes[0].offer(elapsed, int64(interval))
+
 							if source.burst.snapshot != nil {
-								tap.lanes[0].offer(elapsed, int64(interval))
 								interval = result.acquisitionInterval
-							} else {
-								offer(&tap.lanes[0], elapsed, int64(interval), 0)
 							}
 						}
 
@@ -717,6 +719,10 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 						}
 
 						for lane := range source.burst.labels {
+							if result.omitted&(1<<lane) != 0 {
+								continue
+							}
+
 							if source.burst.display && lane%2 == 1 && delta[lane] == 0 {
 								continue
 							}
@@ -886,18 +892,15 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 
 			if result.Source.burst != nil {
 				bit = lane - 2
-				if bit < 0 {
-					bit = 7 // Timing metadata is independent of the four counter bits.
-				}
 			}
 
 			trial := tap.lanes[lane].laneSeries(name+"/"+label, result, bit)
 			trial.Method = tap.method
 			trial.Role = label
 
-			if tap.rejected > 0 || tap.deferred > 0 || tap.attempts < trial.Expected {
-				trial.Assurance = Rejected
-			}
+			tap.statistics(&trial)
+
+			trial.Truncated = trial.Truncated || tap.truncated.Load()
 
 			if result.Source.burst != nil {
 				switch lane {
@@ -914,10 +917,6 @@ func captureWindow(ctx context.Context, registry *Registry, original []Source, s
 						trial.Role = "display period"
 					}
 				}
-			}
-
-			if lane == 0 {
-				tap.statistics(&trial)
 			}
 
 			series = append(series, trial)
@@ -1325,7 +1324,7 @@ func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 	trial.Times = make([]time.Duration, len(trial.Values))
 
 	burst := result.Source.burst
-	if burst != nil && burst.gauge && bit < len(burst.labels) {
+	if burst != nil && burst.gauge && bit >= 0 && bit < len(burst.labels) {
 		trial.Deltas = make([]int64, len(trial.Values))
 	}
 
@@ -1333,8 +1332,14 @@ func (tap *capture) laneSeries(name string, result *Result, bit int) rawSeries {
 		item := tap.stream[position]
 		tap.stream[position] = reading{}
 
-		if item.accepted != nil {
+		if bit >= 0 && item.accepted != nil {
 			trial.Accepted[position] = *item.accepted&(1<<bit) != 0
+
+			// A zero token was never committed. Committed tokens retain
+			// their upper bits even when every counter lane was omitted.
+			if *item.accepted != 0 && !trial.Accepted[position] {
+				trial.Omitted++
+			}
 		} else if position < len(tap.hardware) {
 			trial.Accepted[position] = tap.hardware[position]
 		}

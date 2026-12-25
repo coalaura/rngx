@@ -102,6 +102,18 @@ func discoveryReason(err error) string {
 		return "initialization failed"
 	case errors.Is(err, errBusy), errors.Is(err, syscall.EBUSY), errors.Is(err, syscall.EAGAIN):
 		return "resource contention"
+	case errors.Is(err, errDWMLayout):
+		return "unexpected DWM timing structure size"
+	case errors.Is(err, errDWMClock):
+		return "QPC counter or frequency unavailable"
+	case errors.Is(err, errDWMMissing):
+		return "missing vblank QPC timestamp"
+	case errors.Is(err, errDWMFuture):
+		return "vblank QPC timestamp after query"
+	case errors.Is(err, errDWMStale):
+		return "vblank QPC timestamp over one second old"
+	case errors.Is(err, errDWMComposition):
+		return "composition QPC missing, stale or future; refresh only"
 	case errors.Is(err, ErrUnavailable), errors.Is(err, strconv.ErrRange), errors.Is(err, strconv.ErrSyntax):
 		return "invalid measurement"
 	default:

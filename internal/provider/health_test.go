@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha512"
 	"encoding/binary"
@@ -246,6 +247,48 @@ func TestReplayAlignments(t *testing.T) {
 	err := state.collect(t.Context(), &result)
 	if !errors.Is(err, ErrQuarantined) || position != 128 {
 		t.Fatalf("lost match across batch boundary: %v after %d bytes", err, position)
+	}
+}
+
+func TestBatchIndex(t *testing.T) {
+	var original [WindowBytes]byte
+
+	for offset := 0; offset < len(original); offset += 64 {
+		batch := sha512.Sum512([]byte{byte(offset / 64)})
+		copy(original[offset:], batch[:])
+	}
+
+	// Force all aligned starts into the same chain, including the oldest.
+	for offset := 0; offset < len(original); offset += 16 {
+		clear(original[offset : offset+2])
+	}
+
+	for shift := -1; shift < 16; shift++ {
+		data := original
+
+		if shift >= 0 {
+			copy(data[WindowBytes-16-shift:], data[:16])
+		}
+
+		var seen batchIndex
+
+		for end := 64; end <= len(data); end += 64 {
+			start := max(0, end-64-15)
+			want := false
+
+			for prior := 0; prior+16 < end; prior += 16 {
+				if bytes.Contains(data[max(start, prior+1):end], data[prior:prior+16]) {
+					want = true
+
+					break
+				}
+			}
+
+			got := seen.repeated(data[:end], start)
+			if got != want || got != (end == len(data) && shift >= 0) {
+				t.Fatal(shift, end, got, want)
+			}
+		}
 	}
 }
 

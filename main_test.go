@@ -317,6 +317,8 @@ func TestColdStart(t *testing.T) {
 func BenchmarkColdStart(b *testing.B) {
 	b.ReportAllocs()
 
+	var cpu time.Duration
+
 	environment := append(os.Environ(), "rngx_COLD_CHILD=1")
 
 	for b.Loop() {
@@ -331,6 +333,12 @@ func BenchmarkColdStart(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+
+		cpu += child.ProcessState.UserTime() + child.ProcessState.SystemTime()
+	}
+
+	if cpu > 0 {
+		b.ReportMetric(float64(cpu)/float64(b.N), "child-cpu-ns/op")
 	}
 }
 
