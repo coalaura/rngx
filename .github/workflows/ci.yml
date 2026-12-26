@@ -46,7 +46,7 @@ jobs:
           - { goos: windows, goarch: amd64, runner: windows-2025 }
           - { goos: windows, goarch: arm64, runner: windows-11-arm }
           - { goos: darwin, goarch: amd64, runner: macos-15-intel }
-          - { goos: darwin, goarch: arm64, runner: avrea-macos-26-4-vcpu }
+          - { goos: darwin, goarch: arm64, runner: avrea-macos-26-8-vcpu }
     defaults:
       run:
         shell: bash
