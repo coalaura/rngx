@@ -22,6 +22,10 @@ func TestInvalidGenerationOptions(t *testing.T) {
 		"key ed25519 extra -o prefix",
 		"key rsa -o prefix",
 		"key x25519 -o prefix -e raw",
+		"key ed25519 -o prefix -e ssh",
+		"key ml-dsa-65-ed25519 -o prefix -e ssh",
+		"key ssh-mldsa44-ed25519 -o prefix -e pem",
+		"-e der key ssh-mldsa87-p384 -o prefix",
 		"-e base64 key x25519 -o prefix",
 		"key ed25519 -o prefix -n 32",
 		"-n 32 key ed25519 -o prefix",
@@ -58,6 +62,7 @@ func TestOutputProtection(t *testing.T) {
 
 	cases := [][]string{
 		{"rngx", "key", "ed25519", "-o", prefix, "--physical", "-v"},
+		{"rngx", "key", "ssh-mldsa44-ed25519", "-o", prefix, "--physical"},
 		{"rngx", "-o", prefix, "--physical"},
 	}
 

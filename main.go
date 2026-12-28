@@ -75,11 +75,14 @@ func commandWithDiscovery(output io.Writer, discover discovery) *cli.Command {
 		HideHelpCommand: true,
 		Commands: []*cli.Command{
 			{
-				Name:        "key",
-				Usage:       "Write an unencrypted PKCS#8 private key and SPKI public key",
-				ArgsUsage:   "<algorithm> -o <prefix>",
-				Description: "Algorithms: ed25519, x25519, ecdsa-p256, ecdsa-p384, ecdsa-p521, ml-dsa-44, ml-dsa-65, ml-dsa-87. Encoding: pem (default) or der.",
-				Action:      action,
+				Name:      "key",
+				Usage:     "Write an unencrypted private key and its public key",
+				ArgsUsage: "<algorithm> -o <prefix>",
+				Description: `Algorithms: ed25519, x25519, ecdsa-p256, ecdsa-p384, ecdsa-p521, ml-dsa-44, ml-dsa-65, ml-dsa-87.
+Composite signatures: ml-dsa-44-ed25519, ml-dsa-44-ecdsa-p256, ml-dsa-65-ed25519, ml-dsa-65-ecdsa-p256, ml-dsa-65-ecdsa-p384, ml-dsa-87-ecdsa-p384, ml-dsa-87-ecdsa-p521.
+Encoding: pem (default) or der for PKCS#8 and SPKI.
+OpenSSH: ssh-mldsa44-ed25519 or ssh-mldsa87-p384 (experimental). These names select ssh encoding and write <prefix> and <prefix>.pub.`,
+				Action: action,
 			},
 		},
 		Flags: []cli.Flag{
@@ -93,7 +96,7 @@ func commandWithDiscovery(output io.Writer, discover discovery) *cli.Command {
 			&cli.StringFlag{
 				Name:    "encoding",
 				Aliases: []string{"e"},
-				Usage:   "bytes: raw (default), hex, base32, base64, base64url (unpadded); keys: pem (default), der",
+				Usage:   "bytes: raw (default), hex, base32, base64, base64url (unpadded); keys: pem (default), der, ssh (supported composites)",
 			},
 			&cli.StringFlag{
 				Name:    "output",
@@ -148,7 +151,9 @@ func run(ctx context.Context, command *cli.Command, output io.Writer, discover d
 			return errors.New("expected one algorithm: rngx key <algorithm> -o <prefix>")
 		}
 
-		algorithm, err = findAlgorithm(command.Args().First())
+		name := command.Args().First()
+
+		algorithm, err = findAlgorithm(name)
 		if err != nil {
 			return err
 		}
@@ -157,16 +162,26 @@ func run(ctx context.Context, command *cli.Command, output io.Writer, discover d
 			return errors.New("key generation requires a filename prefix (--output/-o)")
 		}
 
-		if !command.IsSet("encoding") {
+		if name == algorithm.sshName {
+			if command.IsSet("encoding") && encoding != "ssh" {
+				return fmt.Errorf("%s requires ssh encoding (use %s for pem or der)", name, algorithm.name)
+			}
+
+			encoding = "ssh"
+		} else if !command.IsSet("encoding") {
 			encoding = "pem"
 		}
 
-		if encoding != "pem" && encoding != "der" {
-			return fmt.Errorf("unsupported key encoding %q (use pem or der)", encoding)
+		if encoding == "ssh" && algorithm.sshName == "" {
+			return fmt.Errorf("ssh encoding requires ssh-mldsa44-ed25519 or ssh-mldsa87-p384")
 		}
 
-		summary.algorithm = algorithm.name
-		count = int64(algorithm.size())
+		if encoding != "pem" && encoding != "der" && encoding != "ssh" {
+			return fmt.Errorf("unsupported key encoding %q (use pem, der or ssh)", encoding)
+		}
+
+		summary.algorithm = name
+		count = int64(algorithm.drawSize(encoding))
 	} else {
 		if command.Args().Present() {
 			return errors.New("unexpected argument: use --bytes to specify a byte count")

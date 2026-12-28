@@ -40,18 +40,28 @@ rngx key ed25519 -o signing
 rngx --physical key x25519 -o exchange
 rngx key ecdsa-p384 -o signing384 -e der
 rngx key ml-dsa-87 -o signing87 --physical -v
+
+# Generate a hybrid SSH identity or a composite signing key in PEM
+rngx key ssh-mldsa44-ed25519 -o id_hybrid
+rngx key ml-dsa-65-ecdsa-p384 -o signing_hybrid
 ```
 
 `rngx key <algorithm>` accepts `ed25519`, `x25519`, `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521`, `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`. The algorithm determines the key size. Shared flags can appear before or after `key`. Both modes supply key seeds or ECDSA scalar candidates directly, with the same assurance floor across retries.
 
-`-o signing` writes an **unencrypted** PKCS#8 private key to `signing.pem` and a SubjectPublicKeyInfo public key to `signing.pub.pem`. Use `-e der` for `.der` and `.pub.der`. Output files are created exclusively with owner-only access (a protected ACL on Windows). Use a trusted directory. Verbose key diagnostics include the SHA-256 fingerprint of the DER public key.
+For [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073) composite signatures, use `ml-dsa-44-ed25519`, `ml-dsa-44-ecdsa-p256`, `ml-dsa-65-ed25519`, `ml-dsa-65-ecdsa-p256`, `ml-dsa-65-ecdsa-p384`, `ml-dsa-87-ecdsa-p384` or `ml-dsa-87-ecdsa-p521`. The consuming tool must support the specific combination.
+
+`-o signing` writes an **unencrypted** PKCS#8 private key to `signing.pem` and a SubjectPublicKeyInfo public key to `signing.pub.pem`. Use `-e der` for `.der` and `.pub.der`. Verbose key diagnostics include the SHA-256 fingerprint of the DER public key.
+
+For SSH authentication, `ssh-mldsa44-ed25519` selects OpenSSH format automatically. Both client and server need support for this key type (OpenSSH 10.6 or later). `ssh-mldsa87-p384` is [experimental](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-03.html). You can also use `-e ssh` with `ml-dsa-44-ed25519` or `ml-dsa-87-ecdsa-p384`. The SSH example writes an **unencrypted** OpenSSH private key to `id_hybrid` and an `authorized_keys` line to `id_hybrid.pub`. Use `-v` for the SSH fingerprint.
+
+All key files are created exclusively with owner-only access (a protected ACL on Windows). Use a trusted directory.
 
 ### Flags
 
 | Flag | Short | Default | Description |
 | --- | --- | --- | --- |
 | `--bytes` | `-n` | `32` | Number of random bytes to generate before encoding. |
-| `--encoding` | `-e` | `raw` / `pem` | Bytes: `raw`, `hex`, `base32`, `base64` or `base64url` (unpadded). Keys: `pem` or `der`. |
+| `--encoding` | `-e` | `raw` / `pem` / `ssh` | Bytes: `raw`, `hex`, `base32`, `base64` or `base64url` (unpadded). Keys: `pem` or `der`, plus `ssh` for the two SSH combinations. |
 | `--output` | `-o` | stdout for bytes | New file for bytes or required filename prefix for keys. |
 | `--physical` | | `false` | Require qualified physical hardware and complete 2 KiB windows; output SHA3-256 digests without expansion. |
 | `--sources` | | `false` | Probe local sources, report health and assurance on stderr and exit. |

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -290,7 +291,9 @@ func (summary *diagnostics) generation(output io.Writer, physical bool, count in
 	if summary.algorithm != "" {
 		fmt.Fprintf(output, "%s: %d B drawn for key generation.\n", status, summary.OutputBytes)
 
-		if err == nil {
+		if err == nil && encoding == "ssh" {
+			fmt.Fprintf(output, "Public key fingerprint (SSH): SHA256:%s\n", base64.RawStdEncoding.EncodeToString(summary.fingerprint[:]))
+		} else if err == nil {
 			fmt.Fprintf(output, "Public key fingerprint (SHA-256, SPKI): %x\n", summary.fingerprint)
 		}
 

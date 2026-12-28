@@ -82,6 +82,7 @@ func (probe *sensor) read(result *Result) error {
 	var encoded [8]byte
 
 	binary.LittleEndian.PutUint64(encoded[:], uint64(value))
+
 	// Assessment includes baseline and unchanged readings as well.
 	if result.trace != nil {
 		result.traceAt = end
