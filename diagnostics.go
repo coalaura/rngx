@@ -232,6 +232,8 @@ func (row *sourceRow) hardware(output io.Writer) {
 func (summary *diagnostics) generation(output io.Writer, physical bool, count int64, encoding string, err error) {
 	losses := summary.losses
 
+	fmt.Fprintln(output)
+
 	if summary.algorithm != "" {
 		fmt.Fprintf(output, "Key algorithm: %s. Encoding: %s.\n", summary.algorithm, encoding)
 	}
