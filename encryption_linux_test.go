@@ -85,8 +85,20 @@ func TestEncryptedPKCS8(t *testing.T) {
 }
 
 func TestEncryptedSSH(t *testing.T) {
+	names := []string{"ed25519", "ecdsa-p256", "ecdsa-p384", "ecdsa-p521", "ml-dsa-44-ed25519"}
+
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			checkEncryptedSSH(t, name)
+		})
+	}
+}
+
+func checkEncryptedSSH(t *testing.T, name string) {
+	t.Helper()
+
 	prefix := filepath.Join(t.TempDir(), "pair")
-	args := []string{"ssh-mldsa44-ed25519", "--iterations", "2"}
+	args := []string{name, "-e", "openssh", "--iterations", "2"}
 
 	err := encryptedPair(t, prefix, args, testPassword+"\r", testPassword+"\r")
 	if err != nil {

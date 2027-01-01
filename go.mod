@@ -3,6 +3,7 @@ module github.com/coalaura/rngx
 go 1.27.5
 
 require (
+	github.com/cloudflare/circl v1.6.5
 	github.com/coalaura/plain v1.6.9
 	github.com/dchest/bcrypt_pbkdf v1.0.0
 	github.com/urfave/cli/v3 v3.17.1

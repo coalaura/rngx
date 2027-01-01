@@ -50,7 +50,8 @@ func TestEncryptionFlags(t *testing.T) {
 		"key ed25519 -o test --encrypt --iterations 0",
 		"key ed25519 -o test --encrypt --iterations -1",
 		"key ed25519 -o test --encrypt --iterations 2147483648",
-		"key ssh-mldsa44-ed25519 -o test --encrypt --iterations 2049",
+		"key ml-dsa-44-ed25519 -e openssh -o test --encrypt --iterations 2049",
+		"key ed25519 -e openssh -o test --encrypt --iterations 2049",
 	}
 
 	for _, flags := range cases {

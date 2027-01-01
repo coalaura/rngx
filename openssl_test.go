@@ -39,6 +39,11 @@ func TestOpenSSL(t *testing.T) {
 	encodings := []string{"pem", "der"}
 
 	for _, algorithm := range algorithms {
+		// OpenSSL 3.5 does not support RFC 10073. TestCompositeDER checks its vectors.
+		if algorithm.composite != 0 {
+			continue
+		}
+
 		for _, encoding := range encodings {
 			t.Run(algorithm.name+"/"+encoding, func(t *testing.T) {
 				run := cliRunner(t)

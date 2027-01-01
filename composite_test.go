@@ -89,13 +89,13 @@ func TestCompositeSSH(t *testing.T) {
 	// digests of the serialized private and public keys.
 	vectors := []compositeVector{
 		{
-			name:    "ssh-mldsa44-ed25519",
+			name:    "ml-dsa-44-ed25519",
 			input:   "2f0fd808e03d87f54b8c1e0ea2e69e91f6d1314d33e0d242d10be430217b5eda5411f8c34d986692b54cda494da722e14376165fb449e0fe91300664883c6f68",
 			private: "0dd5f7d250f6307a94a969fa08dbba0652c586b531c3803970a04fb36e3f3a68",
 			public:  "2eb99bdc32f68032042d5e9865fac1b6a90496ffe7f5f1099c46822fa2287928",
 		},
 		{
-			name:    "ssh-mldsa87-p384",
+			name:    "ml-dsa-87-ecdsa-p384",
 			input:   "6892e5d6802b31b0f8e2f1ff554184aa0f2c54688da7596c12c555617e7c8e5495374a69aad621a53534d711fc4c394ba4303529982091bfd21ac46a4892a2e34da5e4378a0c3851da644e19be64e6d2",
 			private: "a77a3941f7c852cf408bf0a6cbeadda9a3a3d610ec8d83260f050851bd4af275",
 			public:  "db7feec102ec9bad805f2a068069c5a324ab928e9bca04ce20c4742c9b893cdd",
@@ -110,7 +110,7 @@ func TestCompositeSSH(t *testing.T) {
 			}
 
 			check := []byte{1, 2, 3, 4}
-			secret, public := vectorPair(t, vector.name, "ssh", append(material, check...))
+			secret, public := vectorPair(t, vector.name, "openssh", append(material, check...))
 			block := sshPrivateBlock(t, secret, public)
 
 			if !bytes.Equal(block[:4], check) {
@@ -129,7 +129,7 @@ func TestCompositeSSHRetry(t *testing.T) {
 	scalar := make([]byte, 48)
 	scalar[47] = 128
 
-	secret, public := vectorPair(t, "ssh-mldsa87-p384", "ssh", input, scalar)
+	secret, public := vectorPair(t, "ml-dsa-87-ecdsa-p384", "openssh", input, scalar)
 
 	block := sshPrivateBlock(t, secret, public)
 	raw := block[8+len(public)+4:]
@@ -147,7 +147,7 @@ func TestCompositeFiles(t *testing.T) {
 	}
 
 	prefix := filepath.Join(t.TempDir(), "id")
-	args := []string{"rngx", "key", "ssh-mldsa44-ed25519", "-o", prefix, "--physical"}
+	args := []string{"rngx", "key", "ml-dsa-44-ed25519", "-e", "openssh", "-o", prefix, "--physical"}
 
 	err := commandWithDiscovery(io.Discard, discover).Run(t.Context(), args)
 	if err != nil {
@@ -175,7 +175,7 @@ func TestCompositeFiles(t *testing.T) {
 
 	block := sshPrivateBlock(t, secret, public)
 
-	algorithm, err := findAlgorithm(string(name))
+	algorithm, err := findAlgorithm("ml-dsa-44-ed25519")
 	if err != nil {
 		t.Fatal(err)
 	}

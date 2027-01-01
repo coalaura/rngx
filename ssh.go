@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"errors"
+	"strings"
 )
 
 const (
@@ -14,23 +15,41 @@ const (
 	sshBlockSize = 8
 )
 
-func (key compositeKey) marshalSSH(algorithm keyAlgorithm, check []byte, encryption *keyEncryption) ([]byte, []byte, error) {
+func (key signingKey) marshalSSH(algorithm keyAlgorithm, check []byte, encryption *keyEncryption) ([]byte, []byte, error) {
 	if algorithm.sshName == "" {
 		return nil, nil, errors.New("unsupported SSH key algorithm")
 	}
 
-	// draft-ietf-sshm-composite-sigs: Ed25519 uses fixed-width fields.
-	// P-384 embeds a string for the point and a positive mpint for the scalar.
+	var curve string
+
 	if algorithm.curve != nil {
-		key.public = appendSSHString(nil, key.public)
 		key.secret = sshScalar(key.secret)
 		defer clear(key.secret)
+
+		if algorithm.composite == 0 {
+			curve = strings.TrimPrefix(algorithm.sshName, "ecdsa-sha2-")
+			// The outer SSH string already supplies the mpint length.
+			key.secret = key.secret[4:]
+		} else {
+			// The hybrid embeds both a point string and a scalar mpint.
+			key.public = appendSSHString(nil, key.public)
+		}
 	}
 
 	publicSize := len(key.mlPublic) + len(key.public)
+	blobSize := 4 + len(algorithm.sshName) + 4 + publicSize
 
-	public := make([]byte, 0, 4+len(algorithm.sshName)+4+publicSize)
+	if curve != "" {
+		blobSize += 4 + len(curve)
+	}
+
+	public := make([]byte, 0, blobSize)
 	public = appendSSHString(public, []byte(algorithm.sshName))
+
+	if curve != "" {
+		public = appendSSHString(public, []byte(curve))
+	}
+
 	public = binary.BigEndian.AppendUint32(public, uint32(publicSize))
 	public = append(public, key.mlPublic...)
 	public = append(public, key.public...)

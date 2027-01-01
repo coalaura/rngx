@@ -1,3 +1,5 @@
+github.com/cloudflare/circl v1.6.5 h1:O64F26HEqNhznd/hrC5KZXVKYuKM2rx4deZDTc4ihQA=
+github.com/cloudflare/circl v1.6.5/go.mod h1:h5LNyxAc5nTue9DS5jT+48en2PSDYt3zdGnz5OstK6c=
 github.com/coalaura/plain v1.6.9 h1:UboSIVNL1R/XV8XvzoA/XsPox6wIC8gro1FZzKuuXYY=
 github.com/coalaura/plain v1.6.9/go.mod h1:8RE9XMZjc0DdRt1/coC8bzwSPEeMWMi0fASj6X1pXx8=
 github.com/dchest/bcrypt_pbkdf v1.0.0 h1:yA7I7QWm/GywkYp3Qz0O0tMS1K+OlwLtMtqE74Vwte0=

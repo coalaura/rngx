@@ -56,7 +56,7 @@ func (encryption *keyEncryption) randomSize(encoding string) int {
 		return 0
 	}
 
-	if encoding == "ssh" {
+	if encoding == "openssh" {
 		return saltSize
 	}
 
@@ -97,7 +97,7 @@ func (encryption *keyEncryption) derive(ctx context.Context, encoding string, pa
 		err error
 	)
 
-	if encoding == "ssh" {
+	if encoding == "openssh" {
 		key, err = bcrypt_pbkdf.Key(password, encryption.salt[:], encryption.iterations, aesKeySize+aes.BlockSize)
 	} else {
 		key, err = deriveAESKey(ctx, password, scratch, encryption.salt, encryption.iterations)
@@ -112,7 +112,7 @@ func (encryption *keyEncryption) derive(ctx context.Context, encoding string, pa
 	// bcrypt_pbkdf allocates whole digest blocks, including an unused tail.
 	defer clear(key[:cap(key)])
 
-	if encoding == "ssh" {
+	if encoding == "openssh" {
 		copy(encryption.iv[:], key[aesKeySize:])
 	}
 

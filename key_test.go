@@ -13,6 +13,7 @@ import (
 	"crypto/sha3"
 	"crypto/sha512"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
@@ -30,6 +31,108 @@ import (
 )
 
 var fixtureID atomic.Uint64
+
+func TestKeyHelp(t *testing.T) {
+	var help bytes.Buffer
+
+	root := command(io.Discard)
+	root.Writer = &help
+
+	err := root.Run(t.Context(), []string{"rngx", "key", "--help"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, description, found := strings.Cut(help.String(), "Keys:")
+	if !found {
+		t.Fatal("missing key list")
+	}
+
+	keys, formats, found := strings.Cut(description, "Formats:")
+	if !found || !strings.Contains(formats, "pem (default), der, openssh") {
+		t.Fatal("missing key formats")
+	}
+
+	listed := make(map[string]int, len(algorithms))
+
+	for line := range strings.SplitSeq(keys, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasSuffix(line, ":") {
+			continue
+		}
+
+		for name := range strings.SplitSeq(line, ", ") {
+			listed[name]++
+		}
+	}
+
+	for _, algorithm := range algorithms {
+		if listed[algorithm.name] != 1 {
+			t.Errorf("%s listed %d times", algorithm.name, listed[algorithm.name])
+		}
+
+		delete(listed, algorithm.name)
+	}
+
+	if len(listed) != 0 {
+		t.Errorf("unknown algorithms in help: %v", listed)
+	}
+}
+
+func TestPQKeyMaterial(t *testing.T) {
+	for _, algorithm := range algorithms {
+		if algorithm.slh == 0 && algorithm.kem == 0 {
+			continue
+		}
+
+		t.Run(algorithm.name, func(t *testing.T) {
+			size := 64
+
+			switch {
+			case strings.Contains(algorithm.name, "-128"):
+				size = 48
+			case strings.Contains(algorithm.name, "-192"):
+				size = 72
+			case strings.Contains(algorithm.name, "-256"):
+				size = 96
+			}
+
+			material := make([]byte, size)
+
+			for index := range material {
+				material[index] = byte(index)
+			}
+
+			secret, public := vectorPair(t, algorithm.name, "der", material)
+
+			var private privateKeyInfo
+
+			rest, err := asn1.Unmarshal(secret, &private)
+			if err != nil || len(rest) != 0 {
+				t.Fatalf("invalid PKCS#8: %v", err)
+			}
+
+			var info publicKeyInfo
+
+			rest, err = asn1.Unmarshal(public, &info)
+			if err != nil || len(rest) != 0 || !info.Algorithm.Algorithm.Equal(private.Algorithm.Algorithm) {
+				t.Fatalf("invalid or mismatched SPKI: %v", err)
+			}
+
+			if algorithm.kem != 0 {
+				if !bytes.Equal(private.Private, append([]byte{0x80, 64}, material...)) {
+					t.Fatal("expected seed-only ML-KEM key")
+				}
+
+				return
+			}
+
+			if !bytes.HasPrefix(private.Private, material) || !bytes.Equal(private.Private[2*size/3:], info.Public.Bytes) {
+				t.Fatal("SLH-DSA seeds or public key mismatch")
+			}
+		})
+	}
+}
 
 func TestKeyPairs(t *testing.T) {
 	names := []string{"ed25519", "x25519", "ecdsa-p256", "ecdsa-p384", "ecdsa-p521", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"}
@@ -49,7 +152,7 @@ func TestKeyPairs(t *testing.T) {
 
 func TestScalarSampling(t *testing.T) {
 	for _, algorithm := range algorithms {
-		if algorithm.curve == nil {
+		if algorithm.curve == nil || algorithm.composite != 0 {
 			continue
 		}
 
@@ -202,22 +305,12 @@ func BenchmarkKeyGeneration(b *testing.B) {
 			b.ReportAllocs()
 
 			for b.Loop() {
-				key, err := algorithm.generate(b.Context(), stream.Request(false).Generate)
-				if err != nil {
-					b.Fatal(err)
-				}
-
-				data, err := x509.MarshalPKCS8PrivateKey(key)
+				data, _, err := algorithm.marshalPair(b.Context(), stream.Request(false).Generate, "der", nil)
 				if err != nil {
 					b.Fatal(err)
 				}
 
 				clear(data)
-
-				_, err = x509.MarshalPKIXPublicKey(key.Public())
-				if err != nil {
-					b.Fatal(err)
-				}
 			}
 		})
 	}

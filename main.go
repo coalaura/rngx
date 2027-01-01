@@ -20,6 +20,33 @@ import (
 	"github.com/coalaura/rngx/internal/provider"
 )
 
+const keyDescription = `Keys:
+  PQ signatures:
+    ml-dsa-44, ml-dsa-65, ml-dsa-87
+
+    slh-dsa-sha2-128s, slh-dsa-sha2-128f
+    slh-dsa-sha2-192s, slh-dsa-sha2-192f
+    slh-dsa-sha2-256s, slh-dsa-sha2-256f
+    slh-dsa-shake-128s, slh-dsa-shake-128f
+    slh-dsa-shake-192s, slh-dsa-shake-192f
+    slh-dsa-shake-256s, slh-dsa-shake-256f
+
+  PQ encapsulation:
+    ml-kem-512, ml-kem-768, ml-kem-1024
+
+  Hybrid signatures:
+    ml-dsa-44-ed25519, ml-dsa-44-ecdsa-p256
+    ml-dsa-65-ed25519, ml-dsa-65-ecdsa-p256
+    ml-dsa-65-ecdsa-p384, ml-dsa-87-ecdsa-p384
+    ml-dsa-87-ecdsa-p521
+
+  Deprecated:
+    ed25519, x25519
+    ecdsa-p256, ecdsa-p384, ecdsa-p521
+
+Formats:
+  pem (default), der, openssh`
+
 type unbufferedWriter struct {
 	io.Writer
 }
@@ -76,14 +103,11 @@ func commandWithDiscovery(output io.Writer, discover discovery) *cli.Command {
 		HideHelpCommand: true,
 		Commands: []*cli.Command{
 			{
-				Name:      "key",
-				Usage:     "Write a private key and its public key",
-				ArgsUsage: "<algorithm> -o <prefix>",
-				Description: `Algorithms: ed25519, x25519, ecdsa-p256, ecdsa-p384, ecdsa-p521, ml-dsa-44, ml-dsa-65, ml-dsa-87.
-Composite signatures: ml-dsa-44-ed25519, ml-dsa-44-ecdsa-p256, ml-dsa-65-ed25519, ml-dsa-65-ecdsa-p256, ml-dsa-65-ecdsa-p384, ml-dsa-87-ecdsa-p384, ml-dsa-87-ecdsa-p521.
-Encoding: pem (default) or der for PKCS#8 and SPKI.
-OpenSSH: ssh-mldsa44-ed25519 or ssh-mldsa87-p384 (experimental). These names select ssh encoding and write <prefix> and <prefix>.pub.`,
-				Action: action,
+				Name:        "key",
+				Usage:       "Write a private key and its public key",
+				ArgsUsage:   "<algorithm> -o <prefix>",
+				Description: keyDescription,
+				Action:      action,
 			},
 		},
 		Flags: []cli.Flag{
@@ -97,7 +121,7 @@ OpenSSH: ssh-mldsa44-ed25519 or ssh-mldsa87-p384 (experimental). These names sel
 			&cli.StringFlag{
 				Name:    "encoding",
 				Aliases: []string{"e"},
-				Usage:   "bytes: raw (default), hex, base32, base64, base64url (unpadded); keys: pem (default), der, ssh (supported composites)",
+				Usage:   "bytes: raw (default), hex, base32, base64, base64url (unpadded); keys: pem (default), der, openssh",
 			},
 			&cli.StringFlag{
 				Name:    "output",
@@ -112,7 +136,7 @@ OpenSSH: ssh-mldsa44-ed25519 or ssh-mldsa87-p384 (experimental). These names sel
 				Name:        "iterations",
 				Usage:       "password derivation rounds for --encrypt",
 				Config:      cli.IntegerConfig{Base: 10},
-				DefaultText: "600000 for pem/der, 24 for ssh",
+				DefaultText: "600000 for pem/der, 24 for openssh",
 			},
 			&cli.BoolFlag{
 				Name:  "physical",
@@ -174,28 +198,24 @@ func run(ctx context.Context, command *cli.Command, output io.Writer, discover d
 			return errors.New("key generation requires a filename prefix (--output/-o)")
 		}
 
-		if name == algorithm.sshName {
-			if command.IsSet("encoding") && encoding != "ssh" {
-				return fmt.Errorf("%s requires ssh encoding (use %s for pem or der)", name, algorithm.name)
-			}
-
-			encoding = "ssh"
-		} else if !command.IsSet("encoding") {
+		if !command.IsSet("encoding") {
 			encoding = "pem"
 		}
 
-		if encoding == "ssh" && algorithm.sshName == "" {
-			return fmt.Errorf("ssh encoding requires ssh-mldsa44-ed25519 or ssh-mldsa87-p384")
-		}
-
-		if encoding != "pem" && encoding != "der" && encoding != "ssh" {
-			return fmt.Errorf("unsupported key encoding %q (use pem, der or ssh)", encoding)
+		switch encoding {
+		case "pem", "der":
+		case "openssh":
+			if algorithm.sshName == "" {
+				return fmt.Errorf("%s does not support openssh encoding (use pem or der)", name)
+			}
+		default:
+			return fmt.Errorf("unsupported key encoding %q (use pem, der or openssh)", encoding)
 		}
 
 		if command.Bool("encrypt") {
 			encryption.iterations = 600000
 
-			if encoding == "ssh" {
+			if encoding == "openssh" {
 				encryption.iterations = 24
 			}
 
@@ -206,8 +226,8 @@ func run(ctx context.Context, command *cli.Command, output io.Writer, discover d
 				}
 
 				// Match x/crypto/ssh's maximum accepted bcrypt round count.
-				if encoding == "ssh" && iterations > 2048 {
-					return errors.New("--iterations cannot exceed 2048 for ssh")
+				if encoding == "openssh" && iterations > 2048 {
+					return errors.New("--iterations cannot exceed 2048 for openssh")
 				}
 
 				encryption.iterations = int(iterations)
