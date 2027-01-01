@@ -26,34 +26,11 @@ type memoryCounters struct {
 }
 
 var (
-	kernel         = windows.NewLazySystemDLL("kernel32.dll")
-	queryCycles    = kernel.NewProc("QueryProcessCycleTime")
-	queryMemory    = kernel.NewProc("K32GetProcessMemoryInfo")
-	queryPower     = windows.NewLazySystemDLL("powrprof.dll").NewProc("CallNtPowerInformation")
-	allocateMemory = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtAllocateVirtualMemory")
+	kernel      = windows.NewLazySystemDLL("kernel32.dll")
+	queryCycles = kernel.NewProc("QueryProcessCycleTime")
+	queryMemory = kernel.NewProc("K32GetProcessMemoryInfo")
+	queryPower  = windows.NewLazySystemDLL("powrprof.dll").NewProc("CallNtPowerInformation")
 )
-
-func (region pages) release() error {
-	return windows.VirtualFree(uintptr(unsafe.Pointer(&region[0])), 0, windows.MEM_RELEASE)
-}
-
-func allocatePages(size int) (pages, error) {
-	err := allocateMemory.Find()
-	if err != nil {
-		return nil, err
-	}
-
-	var address *byte
-
-	length := uintptr(size)
-
-	status, _, _ := syscall.SyscallN(allocateMemory.Addr(), uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&address)), 0, uintptr(unsafe.Pointer(&length)), windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
-	if status != 0 {
-		return nil, windows.NTStatus(status)
-	}
-
-	return unsafe.Slice(address, size), nil
-}
 
 func processClock() (string, eventReader, bool) {
 	return "process cycles", processCycles, true

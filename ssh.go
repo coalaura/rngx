@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 )
@@ -12,7 +14,7 @@ const (
 	sshBlockSize = 8
 )
 
-func (key compositeKey) marshalSSH(algorithm keyAlgorithm, check []byte) ([]byte, []byte, error) {
+func (key compositeKey) marshalSSH(algorithm keyAlgorithm, check []byte, encryption *keyEncryption) ([]byte, []byte, error) {
 	if algorithm.sshName == "" {
 		return nil, nil, errors.New("unsupported SSH key algorithm")
 	}
@@ -33,20 +35,39 @@ func (key compositeKey) marshalSSH(algorithm keyAlgorithm, check []byte) ([]byte
 	public = append(public, key.mlPublic...)
 	public = append(public, key.public...)
 
-	// OpenSSH PROTOCOL.key: one unencrypted key, with an empty comment.
+	// OpenSSH PROTOCOL.key: one key with an empty comment. Only the
+	// private block, including its check integers and padding, is encrypted.
+	cipherName := "none"
+	kdfName := "none"
+	alignment := sshBlockSize
+
+	var options []byte
+
+	if encryption.iterations != 0 {
+		cipherName = "aes256-ctr"
+		kdfName = "bcrypt"
+		alignment = aes.BlockSize
+
+		options = make([]byte, 0, 4+saltSize+4)
+		options = appendSSHString(options, encryption.salt[:])
+		options = binary.BigEndian.AppendUint32(options, uint32(encryption.iterations))
+	}
+
 	secretSize := len(key.seed) + len(key.secret)
 	blockSize := 2*sshCheckSize + len(public) + 4 + secretSize + 4
-	padding := (sshBlockSize - blockSize%sshBlockSize) % sshBlockSize
-	headerSize := len(sshMagic) + 2*(4+len("none")) + 4 + 4
+	padding := (alignment - blockSize%alignment) % alignment
+	headerSize := len(sshMagic) + 4 + len(cipherName) + 4 + len(kdfName) + 4 + len(options) + 4
 
 	private := make([]byte, 0, headerSize+4+len(public)+4+blockSize+padding)
 	private = append(private, sshMagic...)
-	private = appendSSHString(private, []byte("none"))
-	private = appendSSHString(private, []byte("none"))
-	private = appendSSHString(private, nil)
+	private = appendSSHString(private, []byte(cipherName))
+	private = appendSSHString(private, []byte(kdfName))
+	private = appendSSHString(private, options)
 	private = binary.BigEndian.AppendUint32(private, 1)
 	private = appendSSHString(private, public)
 	private = binary.BigEndian.AppendUint32(private, uint32(blockSize+padding))
+	start := len(private)
+
 	private = append(private, check...)
 	private = append(private, check...)
 	private = append(private, public...)
@@ -57,6 +78,11 @@ func (key compositeKey) marshalSSH(algorithm keyAlgorithm, check []byte) ([]byte
 
 	for index := 1; index <= padding; index++ {
 		private = append(private, byte(index))
+	}
+
+	if encryption.iterations != 0 {
+		block := private[start:]
+		cipher.NewCTR(encryption.block, encryption.iv[:]).XORKeyStream(block, block)
 	}
 
 	return private, public, nil

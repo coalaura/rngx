@@ -4,14 +4,6 @@ package provider
 
 import "golang.org/x/sys/unix"
 
-func (region pages) release() error {
-	return unix.Munmap(region)
-}
-
-func allocatePages(size int) (pages, error) {
-	return unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
-}
-
 func processClock() (string, eventReader, bool) {
 	return "process CPU ns", func() (uint64, error) {
 		var stamp unix.Timespec

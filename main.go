@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -76,7 +77,7 @@ func commandWithDiscovery(output io.Writer, discover discovery) *cli.Command {
 		Commands: []*cli.Command{
 			{
 				Name:      "key",
-				Usage:     "Write an unencrypted private key and its public key",
+				Usage:     "Write a private key and its public key",
 				ArgsUsage: "<algorithm> -o <prefix>",
 				Description: `Algorithms: ed25519, x25519, ecdsa-p256, ecdsa-p384, ecdsa-p521, ml-dsa-44, ml-dsa-65, ml-dsa-87.
 Composite signatures: ml-dsa-44-ed25519, ml-dsa-44-ecdsa-p256, ml-dsa-65-ed25519, ml-dsa-65-ecdsa-p256, ml-dsa-65-ecdsa-p384, ml-dsa-87-ecdsa-p384, ml-dsa-87-ecdsa-p521.
@@ -104,6 +105,16 @@ OpenSSH: ssh-mldsa44-ed25519 or ssh-mldsa87-p384 (experimental). These names sel
 				Usage:   "new output file for bytes, or required filename prefix for keys",
 			},
 			&cli.BoolFlag{
+				Name:  "encrypt",
+				Usage: "prompt twice for a password and encrypt the private key",
+			},
+			&cli.Int64Flag{
+				Name:        "iterations",
+				Usage:       "password derivation rounds for --encrypt",
+				Config:      cli.IntegerConfig{Base: 10},
+				DefaultText: "600000 for pem/der, 24 for ssh",
+			},
+			&cli.BoolFlag{
 				Name:  "physical",
 				Usage: "require qualified physical hardware and complete 2 KiB windows; SHA3-256 without expansion",
 			},
@@ -127,10 +138,11 @@ OpenSSH: ssh-mldsa44-ed25519 or ssh-mldsa87-p384 (experimental). These names sel
 
 func run(ctx context.Context, command *cli.Command, output io.Writer, discover discovery) error {
 	var (
-		summary   diagnostics
-		algorithm keyAlgorithm
-		writer    io.WriteCloser
-		err       error
+		summary    diagnostics
+		algorithm  keyAlgorithm
+		encryption keyEncryption
+		writer     io.WriteCloser
+		err        error
 	)
 
 	key := command.Name == "key"
@@ -180,9 +192,37 @@ func run(ctx context.Context, command *cli.Command, output io.Writer, discover d
 			return fmt.Errorf("unsupported key encoding %q (use pem, der or ssh)", encoding)
 		}
 
+		if command.Bool("encrypt") {
+			encryption.iterations = 600000
+
+			if encoding == "ssh" {
+				encryption.iterations = 24
+			}
+
+			if command.IsSet("iterations") {
+				iterations := command.Int64("iterations")
+				if iterations < 1 || iterations > math.MaxInt32 {
+					return errors.New("--iterations must be between 1 and 2147483647")
+				}
+
+				// Match x/crypto/ssh's maximum accepted bcrypt round count.
+				if encoding == "ssh" && iterations > 2048 {
+					return errors.New("--iterations cannot exceed 2048 for ssh")
+				}
+
+				encryption.iterations = int(iterations)
+			}
+		} else if command.IsSet("iterations") {
+			return errors.New("--iterations requires --encrypt")
+		}
+
 		summary.algorithm = name
-		count = int64(algorithm.drawSize(encoding))
+		count = int64(algorithm.drawSize(encoding) + encryption.randomSize(encoding))
 	} else {
+		if command.IsSet("encrypt") || command.IsSet("iterations") {
+			return errors.New("--encrypt and --iterations require key generation")
+		}
+
 		if command.Args().Present() {
 			return errors.New("unexpected argument: use --bytes to specify a byte count")
 		}
@@ -246,7 +286,7 @@ func run(ctx context.Context, command *cli.Command, output io.Writer, discover d
 	request := stream.Request(physical)
 
 	if key {
-		err = algorithm.write(ctx, request.Generate, path, encoding, &summary)
+		err = algorithm.write(ctx, request.Generate, path, encoding, &encryption, &summary)
 	} else {
 		summary.destination.output = output
 		summary.file = path != ""

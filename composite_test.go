@@ -202,7 +202,7 @@ func vectorPair(t *testing.T, name, encoding string, draws ...[]byte) ([]byte, [
 		return err
 	}
 
-	secret, public, err := algorithm.marshalPair(t.Context(), draw, encoding)
+	secret, public, err := algorithm.marshalPair(t.Context(), draw, encoding, &keyEncryption{})
 	if err != nil || len(draws) != 0 {
 		t.Fatalf("%d unused draws: %v", len(draws), err)
 	}

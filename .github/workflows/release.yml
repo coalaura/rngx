@@ -29,15 +29,22 @@ jobs:
       - name: Build
         id: build
         uses: coalaura/build@v1
+        env:
+          GOEXPERIMENT: ${{ matrix.goos == 'linux' && 'runtimesecret' || '' }}
         with:
           version: ${{ env.BUILDER_VERSION }}
           os: ${{ matrix.goos }}
           arch: ${{ matrix.goarch }}
           optimization: compatible
           generate: false
+          pre: ${{ matrix.goos == 'linux' && 'export GOEXPERIMENT=runtimesecret' || '' }}
           output: dist/rngx-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goos == 'windows' && '.exe' || '' }}
           go-flags: |
             -ldflags=-X main.version=${{ github.ref_name }}
+
+      - name: Verify runtime/secret support
+        if: matrix.goos == 'linux'
+        run: go version -m "${{ steps.build.outputs.path }}" | grep -E 'GOEXPERIMENT=.*runtimesecret'
 
       - name: Sign
         id: sign

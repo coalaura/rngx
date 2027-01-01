@@ -9,6 +9,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/coalaura/rngx/internal/pages"
 )
 
 func TestNICCrossTimestamps(t *testing.T) {
@@ -196,18 +198,18 @@ func TestPerformanceDeltas(t *testing.T) {
 func TestPrivatePages(t *testing.T) {
 	page := os.Getpagesize()
 
-	region, err := allocatePages(2 * page)
+	region, err := pages.Allocate(2 * page)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	region.touch(page)
+	region.Touch(page)
 
 	if region[0] != 1 || region[page] != 1 || region[page-1] != 0 {
 		t.Error("expected one write per page")
 	}
 
-	err = region.release()
+	err = region.Release()
 	if err != nil {
 		t.Fatal(err)
 	}

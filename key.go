@@ -77,9 +77,9 @@ func (algorithm keyAlgorithm) generate(ctx context.Context, draw drawBytes) (pri
 	return sampleScalar(ctx, draw, algorithm.curve, material)
 }
 
-func (algorithm keyAlgorithm) marshalPair(ctx context.Context, draw drawBytes, encoding string) ([]byte, []byte, error) {
+func (algorithm keyAlgorithm) marshalPair(ctx context.Context, draw drawBytes, encoding string, encryption *keyEncryption) ([]byte, []byte, error) {
 	if algorithm.composite != 0 {
-		return algorithm.marshalComposite(ctx, draw, encoding)
+		return algorithm.marshalComposite(ctx, draw, encoding, encryption)
 	}
 
 	key, err := algorithm.generate(ctx, draw)
@@ -101,7 +101,7 @@ func (algorithm keyAlgorithm) marshalPair(ctx context.Context, draw drawBytes, e
 	return secret, public, err
 }
 
-func (algorithm keyAlgorithm) write(ctx context.Context, draw drawBytes, prefix, encoding string, summary *diagnostics) (err error) {
+func (algorithm keyAlgorithm) write(ctx context.Context, draw drawBytes, prefix, encoding string, encryption *keyEncryption, summary *diagnostics) (err error) {
 	var out outputs
 
 	defer out.finish(&err)
@@ -124,7 +124,16 @@ func (algorithm keyAlgorithm) write(ctx context.Context, draw drawBytes, prefix,
 		return err
 	}
 
-	secret, blob, err := algorithm.marshalPair(ctx, draw, encoding)
+	if encryption.iterations != 0 {
+		defer clear(encryption.iv[:])
+
+		err = encryption.prepare(ctx, draw, encoding)
+		if err != nil {
+			return err
+		}
+	}
+
+	secret, blob, err := algorithm.marshalPair(ctx, draw, encoding, encryption)
 	if err != nil {
 		return err
 	}
@@ -143,6 +152,15 @@ func (algorithm keyAlgorithm) write(ctx context.Context, draw drawBytes, prefix,
 		label = "OPENSSH PRIVATE KEY"
 		encoding = "pem"
 	} else {
+		if encryption.iterations != 0 {
+			secret, err = encryption.encryptPKCS8(secret)
+			if err != nil {
+				return err
+			}
+
+			label = "ENCRYPTED PRIVATE KEY"
+		}
+
 		err = writeKey(public, encoding, "PUBLIC KEY", blob)
 	}
 

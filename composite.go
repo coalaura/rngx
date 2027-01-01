@@ -55,7 +55,7 @@ func (algorithm keyAlgorithm) drawSize(encoding string) int {
 	return algorithm.size()
 }
 
-func (algorithm keyAlgorithm) marshalComposite(ctx context.Context, draw drawBytes, encoding string) ([]byte, []byte, error) {
+func (algorithm keyAlgorithm) marshalComposite(ctx context.Context, draw drawBytes, encoding string, encryption *keyEncryption) ([]byte, []byte, error) {
 	material := make([]byte, algorithm.drawSize(encoding))
 	defer clear(material)
 
@@ -95,7 +95,7 @@ func (algorithm keyAlgorithm) marshalComposite(ctx context.Context, draw drawByt
 	}
 
 	if encoding == "ssh" {
-		return key.marshalSSH(algorithm, material[algorithm.size():])
+		return key.marshalSSH(algorithm, material[algorithm.size():], encryption)
 	}
 
 	return key.marshalDER(algorithm)

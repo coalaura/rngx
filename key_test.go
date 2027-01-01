@@ -144,7 +144,7 @@ func TestPhysicalKeyRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = algorithm.write(t.Context(), draw, prefix, "pem", &summary)
+	err = algorithm.write(t.Context(), draw, prefix, "pem", &keyEncryption{}, &summary)
 	if !errors.Is(err, generator.ErrNoPhysical) || summary.OutputBytes != 32 || summary.OSSeedBytes != 0 || summary.ContributorLosses != 1 {
 		t.Fatalf("retry: %v, %+v", err, summary.Stats)
 	}
@@ -171,7 +171,7 @@ func TestKeyDiagnostics(t *testing.T) {
 
 	stream := generator.Generator{Sources: sources, Stats: &summary.Stats, Report: summary.report, Consumed: summary.consume}
 
-	err := algorithms[0].write(t.Context(), stream.Request(true).Generate, prefix, "der", &summary)
+	err := algorithms[0].write(t.Context(), stream.Request(true).Generate, prefix, "der", &keyEncryption{}, &summary)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,6 +16,8 @@ Download a prebuilt binary from [GitHub Releases](https://github.com/coalaura/rn
 go build .
 ```
 
+On Linux amd64 and arm64, use `GOEXPERIMENT=runtimesecret go build .` to enable the additional memory clearing used by Linux releases.
+
 Go embeds the version from Git when building from a tagged checkout. To set it explicitly when building from a source archive, use `go build -ldflags="-X main.version=v1.2.3" .`.
 
 ## Usage
@@ -37,12 +39,14 @@ rngx --physical --verbose -n 32 -e base64
 # Write bytes to a new file or generate a key pair
 rngx -n 64 -o secret.bin
 rngx key ed25519 -o signing
+rngx key ed25519 -o protected --encrypt --iterations 800000
 rngx --physical key x25519 -o exchange
 rngx key ecdsa-p384 -o signing384 -e der
 rngx key ml-dsa-87 -o signing87 --physical -v
 
 # Generate a hybrid SSH identity or a composite signing key in PEM
 rngx key ssh-mldsa44-ed25519 -o id_hybrid
+rngx key ssh-mldsa44-ed25519 -o id_protected --encrypt
 rngx key ml-dsa-65-ecdsa-p384 -o signing_hybrid
 ```
 
@@ -54,6 +58,13 @@ For [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073) composite signatures, u
 
 For SSH authentication, `ssh-mldsa44-ed25519` selects OpenSSH format automatically. Both client and server need support for this key type (OpenSSH 10.6 or later). `ssh-mldsa87-p384` is [experimental](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-03.html). You can also use `-e ssh` with `ml-dsa-44-ed25519` or `ml-dsa-87-ecdsa-p384`. The SSH example writes an **unencrypted** OpenSSH private key to `id_hybrid` and an `authorized_keys` line to `id_hybrid.pub`. Use `-v` for the SSH fingerprint.
 
+Use `--encrypt` to protect the private key. Enter the same nonempty password twice on a terminal (up to 1023 bytes). The public key stays readable. `--iterations` requires `--encrypt` and overrides the password derivation cost. Lower counts reduce protection against guessing.
+
+- PEM and DER: encrypted PKCS#8 (PBES2, PBKDF2-HMAC-SHA256, AES-256-CBC), default 600000 iterations, range 1-2147483647.
+- OpenSSH: bcrypt_pbkdf and AES-256-CTR, default 24 rounds, range 1-2048 for compatibility with Go SSH readers. Each round is much more expensive than a PBKDF2 iteration.
+
+`rngx` disables echo, reads into locked memory, and clears both input buffers before releasing them. Encryption fails if the terminal or memory lock is unavailable. Linux also excludes these buffers from core dumps. `runtime/secret`, when enabled on supported platforms, helps clear temporary storage during prompting and key derivation. These measures cannot guarantee erasure of every copy made by the OS, terminal, or cryptographic libraries.
+
 All key files are created exclusively with owner-only access (a protected ACL on Windows). Use a trusted directory.
 
 ### Flags
@@ -63,6 +74,8 @@ All key files are created exclusively with owner-only access (a protected ACL on
 | `--bytes` | `-n` | `32` | Number of random bytes to generate before encoding. |
 | `--encoding` | `-e` | `raw` / `pem` / `ssh` | Bytes: `raw`, `hex`, `base32`, `base64` or `base64url` (unpadded). Keys: `pem` or `der`, plus `ssh` for the two SSH combinations. |
 | `--output` | `-o` | stdout for bytes | New file for bytes or required filename prefix for keys. |
+| `--encrypt` | | `false` | Prompt for a password and confirmation to encrypt the private key. |
+| `--iterations` | | `600000` / `24` | Password derivation rounds for encrypted PKCS#8 / OpenSSH keys. Requires `--encrypt`. |
 | `--physical` | | `false` | Require qualified physical hardware and complete 2 KiB windows; output SHA3-256 digests without expansion. |
 | `--sources` | | `false` | Probe local sources, report health and assurance on stderr and exit. |
 | `--verbose` | `-v` | `false` | Print generation summaries or extended source details on stderr. |

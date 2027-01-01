@@ -28,10 +28,11 @@ jobs:
       - name: Verify CLI key pairs with OpenSSL
         env:
           GOFLAGS: -buildvcs=false
+          GOEXPERIMENT: runtimesecret
         run: |
           openssl version
           go build -o rngx .
-          RNGX_TEST_BINARY=./rngx go test -tags openssl -count=1 -v -run '^TestOpenSSL$' .
+          RNGX_TEST_BINARY=./rngx go test -tags openssl -count=1 -v -run '^TestOpenSSL' .
 
   native:
     name: ${{ matrix.goos }}/${{ matrix.goarch }}
@@ -52,6 +53,7 @@ jobs:
         shell: bash
     env:
       BINARY: rngx-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goos == 'windows' && '.exe' || '' }}
+      GOEXPERIMENT: ${{ matrix.goos == 'linux' && 'runtimesecret' || '' }}
     steps:
       - uses: actions/checkout@v7 # v7
         with:
